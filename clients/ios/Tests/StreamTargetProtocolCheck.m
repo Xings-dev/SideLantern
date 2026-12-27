@@ -114,6 +114,79 @@ int main(void) {
         [rejection populateWithData:[@"<root status_code=\"409\"><sidelantern_reason>capture_busy</sidelantern_reason><gamesession>0</gamesession></root>" dataUsingEncoding:NSUTF8StringEncoding]];
         assert(!rejection.isStatusOk);
         assert([[rejection getStringTag:@"sidelantern_reason"] isEqualToString:@"capture_busy"]);
+
+        // Multi virtual display & session status optional attributes
+        assert(!response.multiVirtualDisplay);
+        assert(response.activeSessions == 0);
+        assert(!response.primaryActive);
+        assert([response.primaryViewers isEqualToString:@""]);
+        assert(!response.secondaryActive);
+        assert([response.secondaryViewers isEqualToString:@""]);
+
+        NSString *multiVDXml = @"<root status_code=\"200\" version=\"1\" multi_virtual_display=\"1\" active_sessions=\"3\" primary_active=\"1\" primary_viewers=\" MacBook Pro, iPad \" secondary_active=\"1\" secondary_viewers=\" iPhone 18 \">"
+            "<mode id=\"primary\" available=\"1\" reason=\"\" width=\"2560\" height=\"1440\"/>"
+            "<mode id=\"secondary\" available=\"1\" reason=\"\" is_virtual=\"1\"/>"
+            "<mode id=\"extend\" available=\"1\" reason=\"\" is_virtual=\"1\"/></root>";
+        StreamModesResponse *multiVD = Modes(multiVDXml);
+        assert(multiVD.supportsDisplayModes);
+        assert(multiVD.multiVirtualDisplay);
+        assert(multiVD.activeSessions == 3);
+        assert(multiVD.primaryActive);
+        assert([multiVD.primaryViewers isEqualToString:@"MacBook Pro, iPad"]);
+        assert(multiVD.secondaryActive);
+        assert([multiVD.secondaryViewers isEqualToString:@"iPhone 18"]);
+
+        NSString *badMultiVDXml = @"<root status_code=\"200\" version=\"1\" multi_virtual_display=\"yes\" active_sessions=\"-2\" primary_active=\"2\" primary_viewers=\"   \" secondary_active=\"true\" secondary_viewers=\"  \">"
+            "<mode id=\"primary\" available=\"1\" reason=\"\"/>"
+            "<mode id=\"secondary\" available=\"1\" reason=\"\"/>"
+            "<mode id=\"extend\" available=\"1\" reason=\"\"/></root>";
+        StreamModesResponse *badMultiVD = Modes(badMultiVDXml);
+        assert(badMultiVD.supportsDisplayModes);
+        assert(!badMultiVD.multiVirtualDisplay);
+        assert(badMultiVD.activeSessions == 0);
+        assert(!badMultiVD.primaryActive);
+        assert([badMultiVD.primaryViewers isEqualToString:@""]);
+        assert(!badMultiVD.secondaryActive);
+        assert([badMultiVD.secondaryViewers isEqualToString:@""]);
+
+        NSString *overflowSessionsXml = [multiVDXml stringByReplacingOccurrencesOfString:@"active_sessions=\"3\"" withString:@"active_sessions=\"4294967296\""];
+        assert(Modes(overflowSessionsXml).activeSessions == 0);
+
+        StreamModesResponse *wrongVerMultiVD = Modes([multiVDXml stringByReplacingOccurrencesOfString:@"version=\"1\"" withString:@"version=\"2\""]);
+        assert(!wrongVerMultiVD.supportsDisplayModes);
+        assert(!wrongVerMultiVD.multiVirtualDisplay);
+        assert(wrongVerMultiVD.activeSessions == 0);
+        assert(!wrongVerMultiVD.primaryActive);
+        assert([wrongVerMultiVD.primaryViewers isEqualToString:@""]);
+        assert(!wrongVerMultiVD.secondaryActive);
+        assert([wrongVerMultiVD.secondaryViewers isEqualToString:@""]);
+
+        // Per-host unified 3-mode stream target preferences
+        NSString *prefSuite = [@"SideLantern.VDPrefsCheck." stringByAppendingString:NSUUID.UUID.UUIDString];
+        NSUserDefaults *prefDefaults = [[NSUserDefaults alloc] initWithSuiteName:prefSuite];
+        @try {
+            assert([StreamTargetPreferences hostStreamTargetForHostUUID:@"host-a" userDefaults:prefDefaults] == StreamTargetWirelessDisplay);
+            [StreamTargetPreferences setHostStreamTarget:StreamTargetSecondaryDisplay forHostUUID:@"host-a" userDefaults:prefDefaults];
+            [StreamTargetPreferences setHostStreamTarget:StreamTargetPrimaryDisplay forHostUUID:@"host-b" userDefaults:prefDefaults];
+            assert([StreamTargetPreferences hostStreamTargetForHostUUID:@"host-a" userDefaults:prefDefaults] == StreamTargetSecondaryDisplay);
+            assert([StreamTargetPreferences hostStreamTargetForHostUUID:@"host-b" userDefaults:prefDefaults] == StreamTargetPrimaryDisplay);
+            assert([StreamTargetPreferences hostStreamTargetForHostUUID:@"host-c" userDefaults:prefDefaults] == StreamTargetWirelessDisplay);
+            [prefDefaults setObject:@"invalid" forKey:@"SideLantern.HostStreamTarget.host-a"];
+            assert([StreamTargetPreferences hostStreamTargetForHostUUID:@"host-a" userDefaults:prefDefaults] == StreamTargetWirelessDisplay);
+        } @finally {
+            [prefDefaults removePersistentDomainForName:prefSuite];
+        }
+
+        // SLResolveHostStreamTarget fallback matrix
+        assert(SLResolveHostStreamTarget(StreamTargetWirelessDisplay, YES, YES) == StreamTargetWirelessDisplay);
+        assert(SLResolveHostStreamTarget(StreamTargetSecondaryDisplay, YES, YES) == StreamTargetSecondaryDisplay);
+        assert(SLResolveHostStreamTarget(StreamTargetPrimaryDisplay, YES, YES) == StreamTargetPrimaryDisplay);
+        assert(SLResolveHostStreamTarget(StreamTargetWirelessDisplay, NO, YES) == StreamTargetSecondaryDisplay);
+        assert(SLResolveHostStreamTarget(StreamTargetSecondaryDisplay, YES, NO) == StreamTargetWirelessDisplay);
+        assert(SLResolveHostStreamTarget(StreamTargetWirelessDisplay, NO, NO) == StreamTargetPrimaryDisplay);
+        assert(SLResolveHostStreamTarget(StreamTargetSecondaryDisplay, NO, NO) == StreamTargetPrimaryDisplay);
+        assert(SLResolveHostStreamTarget(StreamTargetPrimaryDisplay, NO, NO) == StreamTargetPrimaryDisplay);
+
         puts("Stream target preferences and API protocol checks passed.");
     }
     return 0;

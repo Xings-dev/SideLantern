@@ -11,6 +11,7 @@
 - (NSInteger)getCurrentOscState;
 - (void)cancelTouchInput;
 - (void)updateVideoWidth:(int)width height:(int)height;
+- (CGRect)getVideoAreaFrame;
 @end
 @protocol TouchCheckController <NSObject>
 - (void)applyLiveSettings;
@@ -25,6 +26,14 @@
 @protocol DisplayCheckLaunch <NSObject>
 - (void)prepareToStreamApp:(id)app;
 - (void)openDesktopForHost:(id)host source:(UIView *)source target:(NSInteger)target;
+- (void)openDesktopForHost:(id)host source:(UIView *)source target:(NSInteger)target joinPolicy:(NSString *)joinPolicy;
+- (void)appClicked:(id)app view:(UIView *)view;
+@end
+@protocol DisplayCheckBrowser <NSObject>
+- (void)updateStreamModes:(id)modes forHostUUID:(NSString *)hostUUID;
+@end
+@protocol DisplayCheckModes <NSObject>
+- (void)populateWithData:(NSData *)data;
 @end
 @protocol DisplayCheckHTTP <NSObject>
 - (id)initWithAddress:(NSString *)address httpsPort:(unsigned short)port serverCert:(NSData *)cert;
@@ -118,15 +127,18 @@ static BOOL ContainsTargetSelector(UIView *view) {
     return NO;
 }
 static void CheckDisplayEntry(void) {
+    NSString *hostUUID = @"display-entry-check";
     id host = [NSClassFromString(@"TemporaryHost") new];
-    [host setValue:@"display-entry-check" forKey:@"uuid"];
+    [host setValue:hostUUID forKey:@"uuid"];
     [host setValue:@"Display entry check" forKey:@"name"];
     [host setValue:@"127.0.0.1" forKey:@"activeAddress"];
     [host setValue:@47984 forKey:@"httpsPort"];
     [host setValue:@2 forKey:@"state"]; [host setValue:@2 forKey:@"pairState"];
     id app = [NSClassFromString(@"TemporaryApp") new];
     [app setValue:@"Desktop" forKey:@"name"]; [app setValue:@"1" forKey:@"id"]; [app setValue:host forKey:@"host"];
-    [host setValue:[NSSet setWithObject:app] forKey:@"appList"];
+    id game = [NSClassFromString(@"TemporaryApp") new];
+    [game setValue:@"CyberGame" forKey:@"name"]; [game setValue:@"2" forKey:@"id"]; [game setValue:host forKey:@"host"];
+    [host setValue:[NSSet setWithObjects:app, game, nil] forKey:@"appList"];
     Class mainClass = NSClassFromString(@"MainFrameViewController");
     Class testClass = objc_allocateClassPair(mainClass, "DisplayEntryCheckController", 0);
     SEL segue = @selector(performSegueWithIdentifier:sender:);
@@ -135,51 +147,319 @@ static void CheckDisplayEntry(void) {
     id<DisplayCheckLaunch> main = [(UICollectionViewController *)[testClass alloc] initWithCollectionViewLayout:[UICollectionViewFlowLayout new]];
     NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
     id oldTarget = [defaults objectForKey:@"SideLantern.StreamTarget"];
+    NSString *hostTargetKey = [@"SideLantern.HostStreamTarget." stringByAppendingString:hostUUID];
+    id oldHostTarget = [defaults objectForKey:hostTargetKey];
     @try {
         [defaults setObject:@"wireless_display" forKey:@"SideLantern.StreamTarget"];
+        [defaults removeObjectForKey:hostTargetKey];
         [main prepareToStreamApp:app];
         Require([[[(id)main valueForKey:@"streamConfig"] valueForKey:@"sideLanternMode"] isEqualToString:@"primary"], @"An old saved target changed the normal desktop mode");
+        Require([[(id)main valueForKey:@"streamConfig"] valueForKey:@"sideLanternJoinPolicy"] == nil, @"Normal desktop launch must not include joinPolicy");
+
         id owner = [NSClassFromString(@"DeviceBrowserViewController") new];
         [owner setValue:^BOOL(id selectedHost) { return YES; } forKey:@"supportsFiles"];
-        [owner setValue:^(id selectedHost, UIView *source) { [main openDesktopForHost:selectedHost source:source target:1]; } forKey:@"openSecondaryDisplay"];
+        [owner setValue:^(id selectedHost, UIView *source, NSString *joinPolicy) {
+            [main openDesktopForHost:selectedHost source:source target:0 joinPolicy:joinPolicy];
+        } forKey:@"openPrimaryDisplay"];
+        [owner setValue:^(id selectedHost, UIView *source, NSString *joinPolicy) {
+            [main openDesktopForHost:selectedHost source:source target:1 joinPolicy:joinPolicy];
+        } forKey:@"openSecondaryDisplay"];
         [owner setValue:^(id selectedHost, UIView *source) { [main openDesktopForHost:selectedHost source:source target:2]; } forKey:@"openWirelessDisplay"];
-        id<DisplayCheckHeader> header = [(id<DisplayCheckHeader>)[NSClassFromString(@"DBDetailHeader") alloc] initWithFrame:CGRectMake(0, 0, 600, 500)];
+
+        // Feed Option A multi-virtual-display stream modes (idle primary)
+        NSString *idleXml = @"<root status_code=\"200\" version=\"1\" multi_virtual_display=\"1\" active_sessions=\"0\" primary_active=\"0\" primary_viewers=\"\">"
+            "<mode id=\"primary\" available=\"1\" reason=\"\" width=\"2560\" height=\"1440\"/>"
+            "<mode id=\"secondary\" available=\"1\" reason=\"\" is_virtual=\"1\"/>"
+            "<mode id=\"extend\" available=\"1\" reason=\"\" is_virtual=\"1\"/></root>";
+        id<DisplayCheckModes> idleModes = [NSClassFromString(@"StreamModesResponse") new];
+        [idleModes populateWithData:[idleXml dataUsingEncoding:NSUTF8StringEncoding]];
+        Require([[(id)idleModes valueForKey:@"multiVirtualDisplay"] boolValue], @"StreamModesResponse failed to parse multi_virtual_display");
+        Require([[(id)idleModes valueForKey:@"activeSessions"] integerValue] == 0, @"StreamModesResponse activeSessions mismatch");
+        [(id<DisplayCheckBrowser>)owner updateStreamModes:idleModes forHostUUID:hostUUID];
+
+        id<DisplayCheckHeader> header = [(id<DisplayCheckHeader>)[NSClassFromString(@"DBDetailHeader") alloc] initWithFrame:CGRectMake(0, 0, 393, 520)];
         [(id)header setValue:owner forKey:@"owner"];
         [header configure:host cache:[NSCache new] allApps:NO];
+        [(UIView *)header layoutIfNeeded];
+
+        UIButton *hero = [(id)header valueForKey:@"desktop"];
+        UIButton *submodePill = [(id)header valueForKey:@"submodePill"];
+        UIView *card = [(id)header valueForKey:@"card"];
+        UIView *statusDot = [(id)header valueForKey:@"statusDot"];
+        UILabel *watchingBadge = [(id)header valueForKey:@"primaryWatchingBadge"];
+        UILabel *quickTitle = [(id)header valueForKey:@"quickTitle"];
+        UIButton *manageBtn = [(id)header valueForKey:@"manage"];
         NSArray<UIButton *> *features = [(id)header valueForKey:@"features"];
-        Require(features.count == 4 && [features[0].accessibilityIdentifier isEqualToString:@"device-feature-files"] &&
-            [features[1].accessibilityIdentifier isEqualToString:@"device-feature-secondary_display"] &&
-            [features[2].accessibilityIdentifier isEqualToString:@"device-feature-wireless_display"] &&
-            [features[3].accessibilityIdentifier isEqualToString:@"device-feature-more"], @"The independent display entries are missing or in the wrong order");
-        Require(features[1].accessibilityHint.length > 0, @"The secondary-only entry is missing its main-display behavior hint");
-        id<DisplayCheckHTTP> http = [(id<DisplayCheckHTTP>)[NSClassFromString(@"HttpManager") alloc] initWithAddress:@"127.0.0.1" httpsPort:47984 serverCert:nil];
-        NSArray *expectedModes = @[@"secondary", @"extend"];
-        for (NSUInteger index = 0; index < expectedModes.count; index++) {
-            [features[index + 1] sendActionsForControlEvents:UIControlEventTouchUpInside];
-            id config = [(id)main valueForKey:@"streamConfig"];
-            Require(displaySegueCount == index * 2 + 1 && [[config valueForKey:@"sideLanternMode"] isEqualToString:expectedModes[index]], @"A display entry launched the wrong mode");
-            [config setValue:[NSMutableData dataWithLength:16] forKey:@"riKey"];
-            for (NSString *verb in @[@"launch", @"resume"]) {
-                NSURLRequest *request = [http newLaunchOrResumeRequest:verb config:config];
-                NSURLComponents *components = [NSURLComponents componentsWithURL:request.URL resolvingAgainstBaseURL:NO];
-                NSPredicate *mode = [NSPredicate predicateWithFormat:@"name == %@ AND value == %@", @"sidelantern_mode", expectedModes[index]];
-                Require([components.queryItems filteredArrayUsingPredicate:mode].count == 1, @"A display launch/resume lost its independent mode parameter");
+
+        Require([hero.accessibilityIdentifier isEqualToString:@"device-connect-virtual-display"], @"Default hero button should target extend virtual display");
+        Require(!submodePill.hidden && watchingBadge.hidden, @"Mode pill must show on VD host and watching badge must stay hidden when extend selected");
+        Require(submodePill.showsMenuAsPrimaryAction && submodePill.menu != nil, @"Mode pill must attach a native UIMenu as primary action");
+        Require(submodePill.menu.children.count == 3, @"Mode pill UIMenu must list extend, secondary, and primary modes");
+        NSUInteger selectedCount = 0;
+        for (NSUInteger i = 0; i < submodePill.menu.children.count; i++) {
+            UIMenuElement *el = submodePill.menu.children[i];
+            Require([el isKindOfClass:UIAction.class], @"Mode pill menu child must be a UIAction");
+            UIAction *action = (UIAction *)el;
+            Require(action.title.length > 0 && ![action.title containsString:@" · "], @"Mode pill UIAction title must be short and separate from subtitle");
+            NSString *detail = nil;
+            if (@available(iOS 16.0, *)) {
+                detail = action.subtitle;
+            } else {
+                detail = action.discoverabilityTitle;
             }
-            [main openDesktopForHost:host source:nil target:0];
-            Require(displaySegueCount == index * 2 + 2 && [[[(id)main valueForKey:@"streamConfig"] valueForKey:@"sideLanternMode"] isEqualToString:@"primary"], @"A secondary display mode leaked into a later normal desktop launch");
+            Require(detail.length > 0, @"Mode pill UIAction must include a subtitle/detail description");
+            Require(action.image != nil, @"Mode pill UIAction must include an SF Symbol image");
+            if (action.state == UIMenuElementStateOn) selectedCount++;
+            if (i == 0) Require(action.state == UIMenuElementStateOn, @"Extend action must be checked by default");
         }
-        Require([[defaults objectForKey:@"SideLantern.StreamTarget"] isEqualToString:@"wireless_display"], @"An independent display entry changed the global preference");
+        Require(selectedCount == 1, @"Exactly one mode menu action must be checked");
+        Require([submodePill pointInside:CGPointMake(CGRectGetMidX(submodePill.bounds), -6) withEvent:nil], @"Mode pill touch target must expand to >= 44pt");
+        CGPoint pillCenterInCard = [card convertPoint:CGPointMake(CGRectGetMidX(submodePill.bounds), CGRectGetMidY(submodePill.bounds)) fromView:submodePill];
+        CGPoint pillExpandedInCard = [card convertPoint:CGPointMake(CGRectGetMidX(submodePill.bounds), -6) fromView:submodePill];
+        Require([card hitTest:pillCenterInCard withEvent:nil] == submodePill, @"Tapping mode pill must hit the pill instead of the hero connect button");
+        Require([card hitTest:pillExpandedInCard withEvent:nil] == submodePill, @"Tapping expanded mode pill touch area must hit the pill instead of the hero connect button");
+        Require(!statusDot.hidden && [statusDot.accessibilityIdentifier isEqualToString:@"device-status-dot"], @"Slim top bar must render compact status dot");
+        Require(features.count == 2 &&
+                [features[0].accessibilityIdentifier isEqualToString:@"device-feature-files"] &&
+                [features[1].accessibilityIdentifier isEqualToString:@"device-stream-settings"],
+                @"Feature strip must be clean 2-column Files | Settings");
+
+        // Verify Manage apps stays strictly on 1 line in English on both 393pt and 375pt widths
+        UIButtonConfiguration *enManageCfg = manageBtn.configuration;
+        enManageCfg.title = @"Manage apps";
+        enManageCfg.titleLineBreakMode = NSLineBreakByTruncatingTail;
+        manageBtn.configuration = enManageCfg;
+        quickTitle.text = @"Quick launch";
+        for (NSNumber *w in @[@393, @375]) {
+            ((UIView *)header).frame = CGRectMake(0, 0, w.doubleValue, 520);
+            [(UIView *)header setNeedsLayout];
+            [(UIView *)header layoutIfNeeded];
+            Require(manageBtn.titleLabel.numberOfLines == 1, @"Manage apps button must stay single-line");
+            Require(manageBtn.titleLabel.lineBreakMode == NSLineBreakByTruncatingTail, @"Manage apps button must truncate instead of wrapping");
+            CGSize enNatural = [manageBtn sizeThatFits:CGSizeMake(CGFLOAT_MAX, 44.0)];
+            Require(manageBtn.bounds.size.width + 0.5 >= ceil(enNatural.width), @"Manage apps button width must fit full English title on 1 line");
+            Require(manageBtn.titleLabel.bounds.size.height <= manageBtn.titleLabel.font.lineHeight * 1.35, @"Manage apps title label wrapped onto multiple lines");
+            Require(!CGRectIntersectsRect(quickTitle.frame, manageBtn.frame), @"Quick launch title and Manage apps pill must not collide");
+        }
+        ((UIView *)header).frame = CGRectMake(0, 0, 393, 520);
+        [header configure:host cache:[NSCache new] allApps:NO];
+        [(UIView *)header layoutIfNeeded];
+
+        id<DisplayCheckHTTP> http = [(id<DisplayCheckHTTP>)[NSClassFromString(@"HttpManager") alloc] initWithAddress:@"127.0.0.1" httpsPort:47984 serverCert:nil];
+        // 1) Default hero tap -> extend (no join policy)
+        displaySegueCount = 0;
+        [hero sendActionsForControlEvents:UIControlEventTouchUpInside];
+        id config = [(id)main valueForKey:@"streamConfig"];
+        Require(displaySegueCount == 1 && [[config valueForKey:@"sideLanternMode"] isEqualToString:@"extend"], @"Default hero tap must launch extend mode");
+        Require([config valueForKey:@"sideLanternJoinPolicy"] == nil, @"Extend launch must omit join policy");
+
+        // 2) Secondary mode selected -> hero tap launches secondary
+        [defaults setObject:@"secondary" forKey:hostTargetKey];
+        [header configure:host cache:[NSCache new] allApps:NO];
+        Require(((UIAction *)submodePill.menu.children[1]).state == UIMenuElementStateOn, @"Secondary menu item must be checked when secondary is selected");
+        [hero sendActionsForControlEvents:UIControlEventTouchUpInside];
+        config = [(id)main valueForKey:@"streamConfig"];
+        Require(displaySegueCount == 2 && [[config valueForKey:@"sideLanternMode"] isEqualToString:@"secondary"], @"Secondary hero tap must launch secondary mode");
+
+        // 3) Primary mode selected when idle -> instant 1-tap primary launch (no join policy)
+        [defaults setObject:@"primary" forKey:hostTargetKey];
+        [header configure:host cache:[NSCache new] allApps:NO];
+        Require(((UIAction *)submodePill.menu.children[2]).state == UIMenuElementStateOn, @"Primary menu item must be checked when primary is selected");
+        [hero sendActionsForControlEvents:UIControlEventTouchUpInside];
+        config = [(id)main valueForKey:@"streamConfig"];
+        Require(displaySegueCount == 3 && [[config valueForKey:@"sideLanternMode"] isEqualToString:@"primary"], @"Idle primary hero tap must launch primary mode");
+        Require([config valueForKey:@"sideLanternJoinPolicy"] == nil, @"Idle primary launch must omit join policy");
+
+        // 4) joinPolicy=join and takeover query param serialization & no leakage on both primary and secondary
+        NSArray<NSString *> *policies = @[@"join", @"takeover"];
+        for (NSNumber *targetNum in @[@0, @1]) {
+            NSString *expectedMode = targetNum.integerValue == 0 ? @"primary" : @"secondary";
+            for (NSString *policy in policies) {
+                [main openDesktopForHost:host source:nil target:targetNum.integerValue joinPolicy:policy];
+                config = [(id)main valueForKey:@"streamConfig"];
+                Require([[config valueForKey:@"sideLanternMode"] isEqualToString:expectedMode], @"Expected mode mismatch for joinPolicy test");
+                Require([[config valueForKey:@"sideLanternJoinPolicy"] isEqualToString:policy], @"joinPolicy must be preserved for primary and secondary");
+                [config setValue:[NSMutableData dataWithLength:16] forKey:@"riKey"];
+                for (NSString *verb in @[@"launch", @"resume"]) {
+                    NSURLRequest *request = [http newLaunchOrResumeRequest:verb config:config];
+                    NSURLComponents *components = [NSURLComponents componentsWithURL:request.URL resolvingAgainstBaseURL:NO];
+                    NSPredicate *pred = [NSPredicate predicateWithFormat:@"name == %@ AND value == %@", @"sidelantern_join_policy", policy];
+                    Require([components.queryItems filteredArrayUsingPredicate:pred].count == 1, @"join/takeover query param missing on launch/resume");
+                }
+            }
+        }
+        [main openDesktopForHost:host source:nil target:0 joinPolicy:@"bogus"];
+        config = [(id)main valueForKey:@"streamConfig"];
+        [config setValue:[NSMutableData dataWithLength:16] forKey:@"riKey"];
+        NSURLRequest *bogusReq = [http newLaunchOrResumeRequest:@"launch" config:config];
+        NSURLComponents *bogusComps = [NSURLComponents componentsWithURL:bogusReq.URL resolvingAgainstBaseURL:NO];
+        NSPredicate *anyJoinPolicy = [NSPredicate predicateWithFormat:@"name == %@", @"sidelantern_join_policy"];
+        Require([bogusComps.queryItems filteredArrayUsingPredicate:anyJoinPolicy].count == 0, @"Invalid join policy must not be serialized");
+
+        [main openDesktopForHost:host source:nil target:2 joinPolicy:@"takeover"];
+        Require([[(id)main valueForKey:@"streamConfig"] valueForKey:@"sideLanternJoinPolicy"] == nil, @"Extend launch must drop joinPolicy");
+
+        [main openDesktopForHost:host source:nil target:0];
+        Require([[(id)main valueForKey:@"streamConfig"] valueForKey:@"sideLanternJoinPolicy"] == nil, @"joinPolicy leaked into subsequent primary launch");
+        [main openDesktopForHost:host source:nil target:1];
+        Require([[(id)main valueForKey:@"streamConfig"] valueForKey:@"sideLanternJoinPolicy"] == nil, @"joinPolicy leaked into subsequent secondary launch");
+
+        // 5) Busy primary badge shows when Primary mode is selected
+        NSString *busyXml = @"<root status_code=\"200\" version=\"1\" multi_virtual_display=\"1\" active_sessions=\"2\" primary_active=\"1\" primary_viewers=\"MacBook Pro\">"
+            "<mode id=\"primary\" available=\"1\" reason=\"\" width=\"2560\" height=\"1440\"/>"
+            "<mode id=\"secondary\" available=\"1\" reason=\"\" is_virtual=\"1\"/>"
+            "<mode id=\"extend\" available=\"1\" reason=\"\" is_virtual=\"1\"/></root>";
+        id<DisplayCheckModes> busyModes = [NSClassFromString(@"StreamModesResponse") new];
+        [busyModes populateWithData:[busyXml dataUsingEncoding:NSUTF8StringEncoding]];
+        Require([[(id)busyModes valueForKey:@"activeSessions"] integerValue] == 2 && [[(id)busyModes valueForKey:@"primaryActive"] boolValue], @"Busy StreamModesResponse parse mismatch");
+        Require([[(id)busyModes valueForKey:@"primaryViewers"] isEqualToString:@"MacBook Pro"], @"primaryViewers parse mismatch");
+        [(id<DisplayCheckBrowser>)owner updateStreamModes:busyModes forHostUUID:hostUUID];
+        [defaults setObject:@"primary" forKey:hostTargetKey];
+        [header configure:host cache:[NSCache new] allApps:NO];
+        Require(!watchingBadge.hidden, @"Watching badge must be visible when primary mode selected and primary_active == 1");
+        UIAction *busyPrimaryAction = (UIAction *)submodePill.menu.children[2];
+        NSString *busyPrimaryDetail = nil;
+        if (@available(iOS 16.0, *)) {
+            busyPrimaryDetail = busyPrimaryAction.subtitle;
+        } else {
+            busyPrimaryDetail = busyPrimaryAction.discoverabilityTitle;
+        }
+        Require([busyPrimaryDetail containsString:@"MacBook Pro"], @"Primary menu item subtitle must include active viewer name");
+
+        // 5b) Busy secondary: badge + UIMenu subtitle + symmetric cross-mode primary dimmed + 0-popup extend
+        NSString *busySecondaryXml = @"<root status_code=\"200\" version=\"1\" multi_virtual_display=\"1\" active_sessions=\"1\" primary_active=\"0\" primary_viewers=\"\" secondary_active=\"1\" secondary_viewers=\"iPad Mini\">"
+            "<mode id=\"primary\" available=\"1\" reason=\"\" width=\"2560\" height=\"1440\"/>"
+            "<mode id=\"secondary\" available=\"1\" reason=\"\" is_virtual=\"1\"/>"
+            "<mode id=\"extend\" available=\"1\" reason=\"\" is_virtual=\"1\"/></root>";
+        id<DisplayCheckModes> busySecondaryModes = [NSClassFromString(@"StreamModesResponse") new];
+        [busySecondaryModes populateWithData:[busySecondaryXml dataUsingEncoding:NSUTF8StringEncoding]];
+        Require([[(id)busySecondaryModes valueForKey:@"secondaryActive"] boolValue], @"secondary_active parse mismatch");
+        Require([[(id)busySecondaryModes valueForKey:@"secondaryViewers"] isEqualToString:@"iPad Mini"], @"secondary_viewers parse mismatch");
+        [(id<DisplayCheckBrowser>)owner updateStreamModes:busySecondaryModes forHostUUID:hostUUID];
+
+        [defaults setObject:@"secondary" forKey:hostTargetKey];
+        [header configure:host cache:[NSCache new] allApps:NO];
+        Require(!watchingBadge.hidden, @"Watching badge must be visible when secondary mode selected and secondary_active == 1");
+        UIAction *busySecondaryAction = (UIAction *)submodePill.menu.children[1];
+        NSString *busySecondaryDetail = nil;
+        if (@available(iOS 16.0, *)) {
+            busySecondaryDetail = busySecondaryAction.subtitle;
+        } else {
+            busySecondaryDetail = busySecondaryAction.discoverabilityTitle;
+        }
+        Require([busySecondaryDetail containsString:@"iPad Mini"], @"Secondary menu item subtitle must include active secondary viewer name");
+
+        [defaults setObject:@"primary" forKey:hostTargetKey];
+        [header configure:host cache:[NSCache new] allApps:NO];
+        Require(!watchingBadge.hidden, @"Watching badge must be visible on primary when secondary_active == 1 (dimmed primary cross-mode conflict)");
+
+        [defaults setObject:@"extend" forKey:hostTargetKey];
+        [header configure:host cache:[NSCache new] allApps:NO];
+        Require(watchingBadge.hidden, @"Watching badge must stay hidden on extend even when secondary_active == 1");
+        displaySegueCount = 0;
+        [hero sendActionsForControlEvents:UIControlEventTouchUpInside];
+        Require(displaySegueCount == 1 && [[[(id)main valueForKey:@"streamConfig"] valueForKey:@"sideLanternMode"] isEqualToString:@"extend"], @"Extend must stay 1-tap 0-popup when secondary_active == 1");
+
+        // 5c) Cross-mode primary active shows watching badge on secondary, while extend stays 1-tap 0-popup
+        [(id<DisplayCheckBrowser>)owner updateStreamModes:busyModes forHostUUID:hostUUID];
+        [defaults setObject:@"secondary" forKey:hostTargetKey];
+        [header configure:host cache:[NSCache new] allApps:NO];
+        Require(!watchingBadge.hidden, @"Watching badge must be visible on secondary when primary_active == 1 (cross-mode conflict)");
+        [defaults setObject:@"extend" forKey:hostTargetKey];
+        [header configure:host cache:[NSCache new] allApps:NO];
+        displaySegueCount = 0;
+        [hero sendActionsForControlEvents:UIControlEventTouchUpInside];
+        Require(displaySegueCount == 1 && [[[(id)main valueForKey:@"streamConfig"] valueForKey:@"sideLanternMode"] isEqualToString:@"extend"], @"Extend must stay 1-tap 0-popup when primary_active == 1");
+
+        // Restore busyModes on primary for subsequent assertions
+        [defaults setObject:@"primary" forKey:hostTargetKey];
+        [header configure:host cache:[NSCache new] allApps:NO];
+
+        // 6) Legacy host fallback (404) hides mode pill & hides files when unsupported
+        id legacyModes = [NSClassFromString(@"StreamModesResponse") new];
+        [legacyModes setValue:@404 forKey:@"httpStatusCode"];
+        [(id<DisplayCheckBrowser>)owner updateStreamModes:legacyModes forHostUUID:hostUUID];
+        [owner setValue:^BOOL(id selectedHost) { return NO; } forKey:@"supportsFiles"];
+        [header configure:host cache:[NSCache new] allApps:NO];
+        Require([hero.accessibilityIdentifier isEqualToString:@"device-enter-desktop"], @"Legacy fallback must use desktop hero button");
+        Require(submodePill.hidden && watchingBadge.hidden, @"Legacy fallback must hide mode pill");
+        Require(submodePill.menu == nil && !submodePill.showsMenuAsPrimaryAction && !submodePill.userInteractionEnabled, @"Legacy fallback must clear mode pill menu and disable interaction");
+        Require(features[0].hidden && !features[1].hidden, @"Legacy fallback must hide Files button when unsupported and keep Settings");
+
+        // 7) Offline host disables hero while keeping Settings enabled
+        [(id<DisplayCheckBrowser>)owner updateStreamModes:idleModes forHostUUID:hostUUID];
         [host setValue:@1 forKey:@"state"];
         [header configure:host cache:[NSCache new] allApps:NO];
-        Require(!features[1].enabled && !features[2].enabled, @"Offline host retained enabled display entries");
+        Require(!hero.enabled && features[1].enabled, @"Offline host must disable hero and keep Settings enabled");
+
+        // 8) App launch follows host's selected stream mode
+        [host setValue:@2 forKey:@"state"];
+        NSMutableDictionary *modesMap = [NSMutableDictionary dictionaryWithObject:idleModes forKey:hostUUID];
+        [(id)main setValue:modesMap forKey:@"_streamModesByHostUUID"];
+
+        // Custom desktop cover artwork must remain visible in extend, secondary, and primary modes
+        // with fallback pine gradient and monitor watermarks hidden and bottom scrim enabled.
+        UIGraphicsBeginImageContextWithOptions(CGSizeMake(200, 120), YES, 1.0);
+        [UIColor.systemRedColor setFill];
+        UIRectFill(CGRectMake(0, 0, 200, 120));
+        UIImage *customCover = UIGraphicsGetImageFromCurrentImageContext();
+        UIGraphicsEndImageContext();
+        NSCache *artworkCache = [NSCache new];
+        [artworkCache setObject:customCover forKey:app];
+        UIView *cover = [(id)header valueForKey:@"cover"];
+        UIImageView *coverImage = [cover valueForKey:@"image"];
+        UIImageView *vdEmblem = [cover valueForKey:@"vdEmblem"];
+        UIImageView *computerIcon = [cover valueForKey:@"computer"];
+        CALayer *vdGradient = [cover valueForKey:@"vdGradient"];
+        CALayer *vdGlow = [cover valueForKey:@"vdGlow"];
+        CALayer *vdScrim = [cover valueForKey:@"vdScrim"];
+        for (NSString *mode in @[@"extend", @"secondary", @"primary"]) {
+            [defaults setObject:mode forKey:hostTargetKey];
+            [header configure:host cache:artworkCache allApps:NO];
+            Require(!coverImage.hidden && coverImage.image == customCover, @"Custom cover artwork must stay visible in all modes");
+            Require(vdEmblem.hidden && computerIcon.hidden && vdGradient.hidden && vdGlow.hidden, @"Fallback gradient and watermarks must hide when custom artwork is set");
+            Require(!vdScrim.hidden && cover.layer.sublayers.lastObject == vdScrim, @"Bottom scrim must remain visible above custom artwork");
+        }
+        [header configure:host cache:[NSCache new] allApps:NO];
+        Require(coverImage.hidden && !vdGradient.hidden && !computerIcon.hidden, @"Pine gradient fallback must reappear when no custom artwork is set");
+        [defaults setObject:@"extend" forKey:hostTargetKey];
+        displaySegueCount = 0;
+        [main appClicked:game view:nil];
+        config = [(id)main valueForKey:@"streamConfig"];
+        Require(displaySegueCount == 1 && [[config valueForKey:@"sideLanternMode"] isEqualToString:@"extend"], @"App launch must follow extend mode");
+        [defaults setObject:@"secondary" forKey:hostTargetKey];
+        [main appClicked:game view:nil];
+        config = [(id)main valueForKey:@"streamConfig"];
+        Require(displaySegueCount == 2 && [[config valueForKey:@"sideLanternMode"] isEqualToString:@"secondary"], @"App launch must follow secondary mode");
+        [defaults setObject:@"primary" forKey:hostTargetKey];
+        [main appClicked:game view:nil];
+        config = [(id)main valueForKey:@"streamConfig"];
+        Require(displaySegueCount == 3 && [[config valueForKey:@"sideLanternMode"] isEqualToString:@"primary"], @"App launch must follow primary mode");
+
+        // 9) Pre-probe nil modes triggers ensureStreamModes before guarded secondary/primary taps
+        [(id<DisplayCheckBrowser>)owner updateStreamModes:nil forHostUUID:hostUUID];
+        [defaults setObject:@"secondary" forKey:hostTargetKey];
+        [header configure:host cache:[NSCache new] allApps:NO];
+        __block NSUInteger probeCalls = 0;
+        [owner setValue:^(id probedHost, void (^completion)(id)) {
+            probeCalls++;
+            completion(busyModes);
+        } forKey:@"ensureStreamModes"];
+        displaySegueCount = 0;
+        [hero sendActionsForControlEvents:UIControlEventTouchUpInside];
+        Require(probeCalls == 1 && displaySegueCount == 0, @"Pre-probe secondary hero tap must await stream modes and block when primaryActive");
+
+        Require([[defaults objectForKey:@"SideLantern.StreamTarget"] isEqualToString:@"wireless_display"], @"An independent display entry changed the global preference");
         NSString *storyboard = UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPad ? @"iPad" : @"iPhone";
         UIViewController *settings = [[UIStoryboard storyboardWithName:storyboard bundle:nil] instantiateViewControllerWithIdentifier:@"settingsFrame"];
         [settings loadViewIfNeeded];
         Require(!ContainsTargetSelector(settings.view), @"Stream targets remain visible in stream settings");
-        puts("Display entry runtime checks passed: primary default, Files/Secondary only/Wireless display/More order, independent secondary and extend launch/resume parameters, offline behavior, and no preference or mode leakage.");
+        puts("Display entry runtime checks passed: unified hero + 3-mode selector, 2-col Files/Settings strip, join/takeover query params, busy watching badge, legacy fallback, offline gating, and app launch following host mode.");
     } @finally {
         if (oldTarget) [defaults setObject:oldTarget forKey:@"SideLantern.StreamTarget"];
         else [defaults removeObjectForKey:@"SideLantern.StreamTarget"];
+        if (oldHostTarget) [defaults setObject:oldHostTarget forKey:hostTargetKey];
+        else [defaults removeObjectForKey:hostTargetKey];
     }
 }
 
@@ -309,7 +589,9 @@ static void Check(void) {
             Require(stream.absoluteTouchMode && controls.window == nil, @"Switching back did not hide controls immediately");
             [controller toggleStreamSettings];
             touch = [TouchCheckContact new];
-            touch.point = CGPointMake(CGRectGetMidX(((UIView *)stream).bounds), CGRectGetMidY(((UIView *)stream).bounds));
+            CGRect touchFrame = [stream getVideoAreaFrame];
+            if (CGRectIsEmpty(touchFrame)) touchFrame = ((UIView *)stream).bounds;
+            touch.point = CGPointMake(CGRectGetMidX(touchFrame), CGRectGetMidY(touchFrame));
             touch.timestamp = NSProcessInfo.processInfo.systemUptime;
             event = [TouchCheckEvent new];
             Begin(stream, touch, event);

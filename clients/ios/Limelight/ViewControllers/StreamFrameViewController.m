@@ -2844,6 +2844,10 @@ static BOOL StreamHasTextResponder(UIView *view) {
             strongSelf.streamConfig.bitRate = strongSelf.streamConfig.savedTargetRemoteBitrateKbps;
             strongSelf.streamConfig.relayBitrateCapped = NO;
         }
+        // Never replay a one-shot takeover policy on background/auto reconnect.
+        if ([strongSelf.streamConfig.sideLanternJoinPolicy isEqualToString:@"takeover"]) {
+            strongSelf.streamConfig.sideLanternJoinPolicy = nil;
+        }
         strongSelf.streamConfig.rtspSessionUrl = nil;
 
         StreamManager *freshManager = [[StreamManager alloc] initWithConfig:strongSelf.streamConfig
@@ -3103,6 +3107,7 @@ static BOOL StreamHasTextResponder(UIView *view) {
     self.streamConfig.appVersion = snapshot.appVersion;
     self.streamConfig.gfeVersion = snapshot.gfeVersion;
     self.streamConfig.sideLanternMode = snapshot.sideLanternMode;
+    self.streamConfig.sideLanternJoinPolicy = snapshot.sideLanternJoinPolicy;
     self.streamConfig.manualVideoEnabled = snapshot.manualVideoEnabled;
     self.streamConfig.remoteTargetIP = snapshot.remoteTargetIP;
     self.streamConfig.relayBitrateCapped = snapshot.relayBitrateCapped;
