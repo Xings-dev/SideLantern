@@ -1,34 +1,32 @@
 {
   "schemaVersion": 1,
-  "updatedAt": "2026-12-26T23:42:57Z",
-  "latestTag": "v0.0.6-rc.2",
-  "releaseDate": "2026-12-26",
+  "updatedAt": "2026-12-27T07:38:34Z",
+  "latestTag": "v0.0.6-rc.3",
+  "releaseDate": "2026-12-27",
   "repoUrl": "https://github.com/Xu-Perry/SideLantern",
-  "checksumsUrl": "https://dl.sidelantern.com/v0.0.6-rc.2/SHA256SUMS.txt",
+  "checksumsUrl": "https://dl.sidelantern.com/v0.0.6-rc.3/SHA256SUMS.txt",
   "platforms": {
     "macos-arm64": {
-      "version": "0.0.6-rc.2",
+      "version": "0.0.6-rc.3",
       "channel": "prerelease",
-      "tag": "v0.0.6-rc.2",
-      "publishedAt": "2026-12-26T23:42:57Z",
-      "filename": "SideLantern-0.0.6-rc.2-arm64.dmg",
-      "url": "https://dl.sidelantern.com/v0.0.6-rc.2/SideLantern-0.0.6-rc.2-arm64.dmg",
-      "fallbackUrl": "https://github.com/Xu-Perry/SideLantern/releases/download/v0.0.6-rc.2/SideLantern-0.0.6-rc.2-arm64.dmg",
-      "sha256": "8bfafb4f02181d9b4f9461d15294d697890b01d4baaeef9f02b7a51802a52b7e",
-      "sizeBytes": 22572740,
+      "tag": "v0.0.6-rc.3",
+      "publishedAt": "2026-12-27T07:38:34Z",
+      "filename": "SideLantern-0.0.6-rc.3-arm64.dmg",
+      "url": "https://dl.sidelantern.com/v0.0.6-rc.3/SideLantern-0.0.6-rc.3-arm64.dmg",
+      "fallbackUrl": "https://github.com/Xu-Perry/SideLantern/releases/download/v0.0.6-rc.3/SideLantern-0.0.6-rc.3-arm64.dmg",
+      "sha256": "811b280cf692fd6db76271970e86c608f6731c0f5fd86b1e5880b0590fff7493",
+      "sizeBytes": 23636932,
       "minOs": "15.0",
       "notes": {
         "zh": [
-          "新增：Windows 主机升级为全新按需动态虚拟显示器——连接时自动按手机、平板或电脑请求的分辨率、刷新率与 HDR 实时创建虚拟屏，断开后自动移除，平时桌面不再残留多余副屏；老版本升级时将自动或在安装向导中引导清理旧版虚拟显示器。",
-          "新增：从后台或系统托盘回到应用时，自动检查是否有新版本（每天最多检查一次，不打扰使用），支持 macOS、Windows、iOS 和 Android 四端。",
-          "修复：彻底解决 Windows 全新安装或重装后虚拟显示器无法正常使用的问题。",
-          "修复：解决桌面端设置中虚拟显示器状态与开关显示异常的问题，优化应用内点击更新后的状态刷新体验。"
+          "多设备同时串流与多块无线副屏：一台电脑现在可以同时连接多台设备。每台设备选择「无线副屏」都会按自身屏幕分辨率动态创建一块独立副屏，串流中各自调节分辨率也互不干扰，断开即自动移除；多台设备还支持同屏共享主屏或「只看副屏」（适合双人手柄联机或一起看画面），且「只看副屏」与「无线副屏」可以同时使用。",
+          "手机与平板设备详情页全新精简：整合为单个「进入桌面」主入口，右上角一键切换「无线副屏 / 只看副屏 / 主屏」并按电脑记住你的选择，下方快速启动应用同步跟随所选模式；有自定义桌面封面图时会直接展示，iOS 端新增原生下拉菜单并优化英文排版。",
+          "稳定性修复：修复 Windows 电脑同时串流多块屏幕时可能崩溃的问题。"
         ],
         "en": [
-          "Added a brand-new on-demand dynamic virtual display for Windows hosts: automatically creates a virtual screen matching your phone, tablet, or computer's requested resolution, refresh rate, and HDR on connect, and cleanly removes it on disconnect so no extra monitor stays behind on your desktop (with automatic or guided cleanup of the legacy virtual display driver during installation).",
-          "Added automatic update checks when returning to the app from the background or system tray (at most once per day) across macOS, Windows, iOS, and Android.",
-          "Fixed an issue where the virtual display could not be used after a clean install or reinstall on Windows.",
-          "Fixed virtual display status and toggle display in desktop settings, and improved status refresh after starting an in-app update."
+          "Multi-device streaming & multiple virtual displays: One computer can now stream to multiple devices at the same time. Each device using Wireless Display gets its own virtual screen matched to its resolution—adjustable independently mid-stream and removed automatically on disconnect. Multiple devices can also share the Primary or Virtual Only screen together (great for local co-op or watching together), and Virtual Only now coexists smoothly with additional Wireless Displays.",
+          "Refined mobile device page (iOS / iPadOS & Android): Simplified to a single Enter Desktop card with a top-right switcher for Wireless Display / Virtual Only / Primary (remembered per host) and Quick Launch apps following the active mode. Custom desktop cover artwork is now shown directly on the hero card, and iOS adds a native dropdown menu with cleaner English layout.",
+          "Stability fix: Fixed a crash on Windows hosts when streaming multiple displays simultaneously."
         ]
       },
       "website": {
@@ -38,34 +36,32 @@
         "badgeEn": "Apple Silicon · Notarized",
         "requirementZh": "macOS 15.0+ (arm64)",
         "requirementEn": "macOS 15.0+ (arm64)",
-        "size": "22 MB",
+        "size": "23 MB",
         "noteZh": "双角色桌面端，含原生虚拟屏",
         "noteEn": "Host & client, native virtual display"
       }
     },
     "windows-x64": {
-      "version": "0.0.6-rc.2",
+      "version": "0.0.6-rc.3",
       "channel": "prerelease",
-      "tag": "v0.0.6-rc.2",
-      "publishedAt": "2026-12-26T23:42:57Z",
-      "filename": "SideLantern-0.0.6-rc.2-win-x64-setup.exe",
-      "url": "https://dl.sidelantern.com/v0.0.6-rc.2/SideLantern-0.0.6-rc.2-win-x64-setup.exe",
-      "fallbackUrl": "https://github.com/Xu-Perry/SideLantern/releases/download/v0.0.6-rc.2/SideLantern-0.0.6-rc.2-win-x64-setup.exe",
-      "sha256": "66db95b4cfd156595e6c98cc7fac70919fa24f980b8a090ac3091a1e5d81bb77",
-      "sizeBytes": 34971039,
+      "tag": "v0.0.6-rc.3",
+      "publishedAt": "2026-12-27T07:38:34Z",
+      "filename": "SideLantern-0.0.6-rc.3-win-x64-setup.exe",
+      "url": "https://dl.sidelantern.com/v0.0.6-rc.3/SideLantern-0.0.6-rc.3-win-x64-setup.exe",
+      "fallbackUrl": "https://github.com/Xu-Perry/SideLantern/releases/download/v0.0.6-rc.3/SideLantern-0.0.6-rc.3-win-x64-setup.exe",
+      "sha256": "33aad209627696a9d78daa7e67f69db626f3fe38b8e5e45711efe0cea0021dbf",
+      "sizeBytes": 35000737,
       "minOs": "10.0.19041",
       "notes": {
         "zh": [
-          "新增：Windows 主机升级为全新按需动态虚拟显示器——连接时自动按手机、平板或电脑请求的分辨率、刷新率与 HDR 实时创建虚拟屏，断开后自动移除，平时桌面不再残留多余副屏；老版本升级时将自动或在安装向导中引导清理旧版虚拟显示器。",
-          "新增：从后台或系统托盘回到应用时，自动检查是否有新版本（每天最多检查一次，不打扰使用），支持 macOS、Windows、iOS 和 Android 四端。",
-          "修复：彻底解决 Windows 全新安装或重装后虚拟显示器无法正常使用的问题。",
-          "修复：解决桌面端设置中虚拟显示器状态与开关显示异常的问题，优化应用内点击更新后的状态刷新体验。"
+          "多设备同时串流与多块无线副屏：一台电脑现在可以同时连接多台设备。每台设备选择「无线副屏」都会按自身屏幕分辨率动态创建一块独立副屏，串流中各自调节分辨率也互不干扰，断开即自动移除；多台设备还支持同屏共享主屏或「只看副屏」（适合双人手柄联机或一起看画面），且「只看副屏」与「无线副屏」可以同时使用。",
+          "手机与平板设备详情页全新精简：整合为单个「进入桌面」主入口，右上角一键切换「无线副屏 / 只看副屏 / 主屏」并按电脑记住你的选择，下方快速启动应用同步跟随所选模式；有自定义桌面封面图时会直接展示，iOS 端新增原生下拉菜单并优化英文排版。",
+          "稳定性修复：修复 Windows 电脑同时串流多块屏幕时可能崩溃的问题。"
         ],
         "en": [
-          "Added a brand-new on-demand dynamic virtual display for Windows hosts: automatically creates a virtual screen matching your phone, tablet, or computer's requested resolution, refresh rate, and HDR on connect, and cleanly removes it on disconnect so no extra monitor stays behind on your desktop (with automatic or guided cleanup of the legacy virtual display driver during installation).",
-          "Added automatic update checks when returning to the app from the background or system tray (at most once per day) across macOS, Windows, iOS, and Android.",
-          "Fixed an issue where the virtual display could not be used after a clean install or reinstall on Windows.",
-          "Fixed virtual display status and toggle display in desktop settings, and improved status refresh after starting an in-app update."
+          "Multi-device streaming & multiple virtual displays: One computer can now stream to multiple devices at the same time. Each device using Wireless Display gets its own virtual screen matched to its resolution—adjustable independently mid-stream and removed automatically on disconnect. Multiple devices can also share the Primary or Virtual Only screen together (great for local co-op or watching together), and Virtual Only now coexists smoothly with additional Wireless Displays.",
+          "Refined mobile device page (iOS / iPadOS & Android): Simplified to a single Enter Desktop card with a top-right switcher for Wireless Display / Virtual Only / Primary (remembered per host) and Quick Launch apps following the active mode. Custom desktop cover artwork is now shown directly on the hero card, and iOS adds a native dropdown menu with cleaner English layout.",
+          "Stability fix: Fixed a crash on Windows hosts when streaming multiple displays simultaneously."
         ]
       },
       "website": {
@@ -82,29 +78,27 @@
     },
     "ios-testflight": {
       "version": "0.0.6",
-      "displayVersion": "0.0.6-rc.2",
+      "displayVersion": "0.0.6-rc.3",
       "channel": "prerelease",
-      "tag": "v0.0.6-rc.2",
-      "publishedAt": "2026-12-26T23:42:57Z",
-      "buildNumber": 14,
+      "tag": "v0.0.6-rc.3",
+      "publishedAt": "2026-12-27T07:38:34Z",
+      "buildNumber": 17,
       "minOs": "15.0",
       "testflightUrl": "https://testflight.apple.com/join/xTmRE2n1",
-      "unsignedIpaUrl": "https://dl.sidelantern.com/v0.0.6-rc.2/SideLantern-0.0.6-rc.2-ios-unsigned.ipa",
-      "unsignedIpaFallbackUrl": "https://github.com/Xu-Perry/SideLantern/releases/download/v0.0.6-rc.2/SideLantern-0.0.6-rc.2-ios-unsigned.ipa",
-      "unsignedIpaSha256": "9c9d5ab3a7053b21ff324b2a5adfdca805d55f7f0ee9eb379e047ef3ff42ee76",
-      "unsignedIpaSizeBytes": 17028719,
+      "unsignedIpaUrl": "https://dl.sidelantern.com/v0.0.6-rc.3/SideLantern-0.0.6-rc.3-ios-unsigned.ipa",
+      "unsignedIpaFallbackUrl": "https://github.com/Xu-Perry/SideLantern/releases/download/v0.0.6-rc.3/SideLantern-0.0.6-rc.3-ios-unsigned.ipa",
+      "unsignedIpaSha256": "55f9fd63b9ab278453ffddd4cbc1867fed56f1d4fd8b91129ce964a2850cf4af",
+      "unsignedIpaSizeBytes": 17050420,
       "notes": {
         "zh": [
-          "新增：Windows 主机升级为全新按需动态虚拟显示器——连接时自动按手机、平板或电脑请求的分辨率、刷新率与 HDR 实时创建虚拟屏，断开后自动移除，平时桌面不再残留多余副屏；老版本升级时将自动或在安装向导中引导清理旧版虚拟显示器。",
-          "新增：从后台或系统托盘回到应用时，自动检查是否有新版本（每天最多检查一次，不打扰使用），支持 macOS、Windows、iOS 和 Android 四端。",
-          "修复：彻底解决 Windows 全新安装或重装后虚拟显示器无法正常使用的问题。",
-          "修复：解决桌面端设置中虚拟显示器状态与开关显示异常的问题，优化应用内点击更新后的状态刷新体验。"
+          "多设备同时串流与多块无线副屏：一台电脑现在可以同时连接多台设备。每台设备选择「无线副屏」都会按自身屏幕分辨率动态创建一块独立副屏，串流中各自调节分辨率也互不干扰，断开即自动移除；多台设备还支持同屏共享主屏或「只看副屏」（适合双人手柄联机或一起看画面），且「只看副屏」与「无线副屏」可以同时使用。",
+          "手机与平板设备详情页全新精简：整合为单个「进入桌面」主入口，右上角一键切换「无线副屏 / 只看副屏 / 主屏」并按电脑记住你的选择，下方快速启动应用同步跟随所选模式；有自定义桌面封面图时会直接展示，iOS 端新增原生下拉菜单并优化英文排版。",
+          "稳定性修复：修复 Windows 电脑同时串流多块屏幕时可能崩溃的问题。"
         ],
         "en": [
-          "Added a brand-new on-demand dynamic virtual display for Windows hosts: automatically creates a virtual screen matching your phone, tablet, or computer's requested resolution, refresh rate, and HDR on connect, and cleanly removes it on disconnect so no extra monitor stays behind on your desktop (with automatic or guided cleanup of the legacy virtual display driver during installation).",
-          "Added automatic update checks when returning to the app from the background or system tray (at most once per day) across macOS, Windows, iOS, and Android.",
-          "Fixed an issue where the virtual display could not be used after a clean install or reinstall on Windows.",
-          "Fixed virtual display status and toggle display in desktop settings, and improved status refresh after starting an in-app update."
+          "Multi-device streaming & multiple virtual displays: One computer can now stream to multiple devices at the same time. Each device using Wireless Display gets its own virtual screen matched to its resolution—adjustable independently mid-stream and removed automatically on disconnect. Multiple devices can also share the Primary or Virtual Only screen together (great for local co-op or watching together), and Virtual Only now coexists smoothly with additional Wireless Displays.",
+          "Refined mobile device page (iOS / iPadOS & Android): Simplified to a single Enter Desktop card with a top-right switcher for Wireless Display / Virtual Only / Primary (remembered per host) and Quick Launch apps following the active mode. Custom desktop cover artwork is now shown directly on the hero card, and iOS adds a native dropdown menu with cleaner English layout.",
+          "Stability fix: Fixed a crash on Windows hosts when streaming multiple displays simultaneously."
         ]
       },
       "website": {
@@ -114,38 +108,36 @@
         "badgeEn": "TestFlight Public Beta",
         "requirementZh": "iOS / iPadOS 15.0+",
         "requirementEn": "iOS / iPadOS 15.0+",
-        "filename": "TestFlight · 0.0.6 (14)",
+        "filename": "TestFlight · 0.0.6 (17)",
         "size": "TestFlight",
-        "secondaryLabelZh": "未签名 IPA (16.2 MB)",
-        "secondaryLabelEn": "Unsigned IPA (16.2 MB)",
+        "secondaryLabelZh": "未签名 IPA (16.3 MB)",
+        "secondaryLabelEn": "Unsigned IPA (16.3 MB)",
         "noteZh": "移动客户端，含触控板与远程 P2P",
         "noteEn": "Client with trackpad gestures & P2P"
       }
     },
     "android-apk": {
-      "version": "0.0.6-rc.2",
+      "version": "0.0.6-rc.3",
       "channel": "prerelease",
-      "tag": "v0.0.6-rc.2",
-      "publishedAt": "2026-12-26T23:42:57Z",
-      "versionCode": 332,
+      "tag": "v0.0.6-rc.3",
+      "publishedAt": "2026-12-27T07:38:34Z",
+      "versionCode": 333,
       "minSdk": 21,
-      "filename": "SideLantern-0.0.6-rc.2-android.apk",
-      "url": "https://dl.sidelantern.com/v0.0.6-rc.2/SideLantern-0.0.6-rc.2-android.apk",
-      "fallbackUrl": "https://github.com/Xu-Perry/SideLantern/releases/download/v0.0.6-rc.2/SideLantern-0.0.6-rc.2-android.apk",
-      "sha256": "9eec0265222dcbb87734f92e70d9cc77ebc94e38ff5f70caad75d05134e1c88c",
-      "sizeBytes": 53535225,
+      "filename": "SideLantern-0.0.6-rc.3-android.apk",
+      "url": "https://dl.sidelantern.com/v0.0.6-rc.3/SideLantern-0.0.6-rc.3-android.apk",
+      "fallbackUrl": "https://github.com/Xu-Perry/SideLantern/releases/download/v0.0.6-rc.3/SideLantern-0.0.6-rc.3-android.apk",
+      "sha256": "d936929b6e7ee30becceb47096fa17ed5b12512471bf1ee77103e46dc0bf11c1",
+      "sizeBytes": 53559950,
       "notes": {
         "zh": [
-          "新增：Windows 主机升级为全新按需动态虚拟显示器——连接时自动按手机、平板或电脑请求的分辨率、刷新率与 HDR 实时创建虚拟屏，断开后自动移除，平时桌面不再残留多余副屏；老版本升级时将自动或在安装向导中引导清理旧版虚拟显示器。",
-          "新增：从后台或系统托盘回到应用时，自动检查是否有新版本（每天最多检查一次，不打扰使用），支持 macOS、Windows、iOS 和 Android 四端。",
-          "修复：彻底解决 Windows 全新安装或重装后虚拟显示器无法正常使用的问题。",
-          "修复：解决桌面端设置中虚拟显示器状态与开关显示异常的问题，优化应用内点击更新后的状态刷新体验。"
+          "多设备同时串流与多块无线副屏：一台电脑现在可以同时连接多台设备。每台设备选择「无线副屏」都会按自身屏幕分辨率动态创建一块独立副屏，串流中各自调节分辨率也互不干扰，断开即自动移除；多台设备还支持同屏共享主屏或「只看副屏」（适合双人手柄联机或一起看画面），且「只看副屏」与「无线副屏」可以同时使用。",
+          "手机与平板设备详情页全新精简：整合为单个「进入桌面」主入口，右上角一键切换「无线副屏 / 只看副屏 / 主屏」并按电脑记住你的选择，下方快速启动应用同步跟随所选模式；有自定义桌面封面图时会直接展示，iOS 端新增原生下拉菜单并优化英文排版。",
+          "稳定性修复：修复 Windows 电脑同时串流多块屏幕时可能崩溃的问题。"
         ],
         "en": [
-          "Added a brand-new on-demand dynamic virtual display for Windows hosts: automatically creates a virtual screen matching your phone, tablet, or computer's requested resolution, refresh rate, and HDR on connect, and cleanly removes it on disconnect so no extra monitor stays behind on your desktop (with automatic or guided cleanup of the legacy virtual display driver during installation).",
-          "Added automatic update checks when returning to the app from the background or system tray (at most once per day) across macOS, Windows, iOS, and Android.",
-          "Fixed an issue where the virtual display could not be used after a clean install or reinstall on Windows.",
-          "Fixed virtual display status and toggle display in desktop settings, and improved status refresh after starting an in-app update."
+          "Multi-device streaming & multiple virtual displays: One computer can now stream to multiple devices at the same time. Each device using Wireless Display gets its own virtual screen matched to its resolution—adjustable independently mid-stream and removed automatically on disconnect. Multiple devices can also share the Primary or Virtual Only screen together (great for local co-op or watching together), and Virtual Only now coexists smoothly with additional Wireless Displays.",
+          "Refined mobile device page (iOS / iPadOS & Android): Simplified to a single Enter Desktop card with a top-right switcher for Wireless Display / Virtual Only / Primary (remembered per host) and Quick Launch apps following the active mode. Custom desktop cover artwork is now shown directly on the hero card, and iOS adds a native dropdown menu with cleaner English layout.",
+          "Stability fix: Fixed a crash on Windows hosts when streaming multiple displays simultaneously."
         ]
       },
       "website": {
