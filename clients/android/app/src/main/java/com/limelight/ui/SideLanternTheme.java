@@ -151,6 +151,12 @@ public final class SideLanternTheme {
         return d;
     }
 
+    public static GradientDrawable pineHeroGradient() {
+        return new GradientDrawable(
+                GradientDrawable.Orientation.TL_BR,
+                new int[]{0xFF103526, 0xFF1A4F39, 0xFF26684C});
+    }
+
     public static int withAlpha(int color, int alpha) {
         return Color.argb(alpha, Color.red(color), Color.green(color), Color.blue(color));
     }

@@ -83,10 +83,11 @@ import android.widget.Toast;
 import org.xmlpull.v1.XmlPullParserException;
 
 /**
- * SideLantern device detail screen:
- * Top bar (back, status, name, more, settings), hero desktop card with
- * Files / Secondary only / Wireless display / More feature bar, and
- * Quick Launch application grid with per-host Manage Apps selection.
+ * SideLantern device detail screen (Unified 3-Mode Entry):
+ * Slim top bar (back, status dot, host name, more),
+ * pine-green hero card titled Enter Desktop with top-right 3-mode selector pill
+ * (Wireless Display / Secondary Only / Primary) and 2-column File Transfer / Settings strip,
+ * and Quick Launch application grid following the same selected display mode.
  */
 public class AppView extends Activity implements FileTransferManager.Listener {
     private String uuidString;
@@ -106,6 +107,43 @@ public class AppView extends Activity implements FileTransferManager.Listener {
     private CachedAppAssetLoader assetLoader;
     private FileTransferManager fileTransferManager;
     private AlertDialog activeAppMenu;
+    private StreamModesResponse streamModes;
+    private boolean streamModesProbeInFlight;
+    private long lastStreamModesProbeMs;
+    private ComputerDetails.State lastObservedState = ComputerDetails.State.UNKNOWN;
+    private PairingManager.PairState lastObservedPairState = PairingManager.PairState.NOT_PAIRED;
+    private SpinnerDialog streamModesProbeSpinner;
+    private final List<StreamModesCallback> streamModesWaiters = new ArrayList<>();
+    private static final long STREAM_MODES_PROBE_INTERVAL_MS = 2000L;
+
+    private interface StreamModesCallback {
+        void onComplete(StreamModesResponse probed);
+    }
+
+    /**
+     * Pure policy helper deciding whether {@code notifyComputerUpdated} should trigger a
+     * {@code /sidelantern/v1/stream-modes} refresh and whether it should bypass throttling.
+     */
+    public static boolean shouldForceStreamModesRefresh(boolean onlinePaired,
+                                                        boolean wasOnlinePaired,
+                                                        int runningGameId,
+                                                        int previousRunningGameId) {
+        if (!onlinePaired) {
+            return false;
+        }
+        return !wasOnlinePaired || runningGameId != previousRunningGameId;
+    }
+
+    public static boolean shouldRefreshStreamModes(boolean onlinePaired,
+                                                   boolean wasOnlinePaired,
+                                                   boolean hasStreamModes,
+                                                   int runningGameId,
+                                                   int previousRunningGameId) {
+        if (!onlinePaired) {
+            return false;
+        }
+        return !wasOnlinePaired || !hasStreamModes || runningGameId != previousRunningGameId;
+    }
 
     private ScrollView scrollView;
     private LinearLayout contentStack;
@@ -166,6 +204,7 @@ public class AppView extends Activity implements FileTransferManager.Listener {
                     managerBinder = localBinder;
                     warmupCurrentHostIfTailscale();
                     populateAppListWithCache();
+                    probeStreamModesAsync(true);
                     startComputerUpdates();
 
                     runOnUiThread(() -> {
@@ -279,11 +318,29 @@ public class AppView extends Activity implements FileTransferManager.Listener {
                     return;
                 }
 
-                if (details.state == ComputerDetails.State.ONLINE
-                        && details.pairState == PairingManager.PairState.PAIRED
+                boolean onlinePaired = details.state == ComputerDetails.State.ONLINE
+                        && details.pairState == PairingManager.PairState.PAIRED;
+                boolean wasOnlinePaired = lastObservedState == ComputerDetails.State.ONLINE
+                        && lastObservedPairState == PairingManager.PairState.PAIRED;
+                boolean forceModesRefresh = shouldForceStreamModesRefresh(
+                        onlinePaired, wasOnlinePaired, details.runningGameId, lastRunningAppId);
+                boolean needsModesRefresh = shouldRefreshStreamModes(
+                        onlinePaired, wasOnlinePaired, streamModes != null, details.runningGameId, lastRunningAppId);
+                lastObservedState = details.state;
+                lastObservedPairState = details.pairState;
+
+                if (onlinePaired
                         && fileTransferManager != null
                         && !fileTransferManager.isCapabilitiesProbed()) {
                     fileTransferManager.refreshCapabilities(null);
+                }
+
+                if (onlinePaired) {
+                    // Always force refresh on state/runningGameId transitions; otherwise throttle periodic refreshes
+                    // so primaryActive / primaryViewers / activeSessions remain fresh while AppView stays open.
+                    probeStreamModesAsync(forceModesRefresh || needsModesRefresh && streamModes == null, null);
+                } else {
+                    streamModes = null;
                 }
 
                 if (details.rawAppList != null && !details.rawAppList.equals(lastRawApplist)) {
@@ -403,6 +460,29 @@ public class AppView extends Activity implements FileTransferManager.Listener {
         PairingManager.PairState pairState = computer != null ? computer.pairState : PairingManager.PairState.NOT_PAIRED;
         boolean onlinePaired = state == ComputerDetails.State.ONLINE && pairState == PairingManager.PairState.PAIRED;
         boolean filesSupported = onlinePaired && fileTransferManager != null && fileTransferManager.getCapabilities() != null;
+        boolean displayModesConfirmed = streamModes != null && streamModes.supportsDisplayModes();
+        boolean showModeSelector = DeviceBrowserPrefs.shouldShowVirtualDisplayHero(
+                computer != null && computer.nvidiaServer, streamModes);
+        boolean extendAvailable = displayModesConfirmed
+                ? streamModes.isModeAvailable(StreamModesResponse.MODE_EXTEND)
+                : showModeSelector;
+        boolean secondaryAvailable = displayModesConfirmed
+                ? streamModes.isModeAvailable(StreamModesResponse.MODE_SECONDARY)
+                : showModeSelector;
+        String preferredMode = DeviceBrowserPrefs.getSelectedDisplayMode(this, uuidString);
+        String effectiveDisplayMode = DeviceBrowserPrefs.resolveEffectiveDisplayMode(
+                preferredMode, extendAvailable, secondaryAvailable);
+        boolean primaryActive = displayModesConfirmed && streamModes.isPrimaryActive();
+        String primaryViewers = displayModesConfirmed
+                ? DeviceBrowserPrefs.formatViewerSummary(streamModes.getPrimaryViewers())
+                : "";
+        boolean secondaryActive = displayModesConfirmed && streamModes.isSecondaryActive();
+        String secondaryViewers = displayModesConfirmed
+                ? DeviceBrowserPrefs.formatViewerSummary(streamModes.getSecondaryViewers())
+                : "";
+        int primaryW = displayModesConfirmed ? streamModes.getModeWidth(StreamModesResponse.MODE_PRIMARY) : 0;
+        int primaryH = displayModesConfirmed ? streamModes.getModeHeight(StreamModesResponse.MODE_PRIMARY) : 0;
+
         NvApp desktopApp = DeviceBrowserPrefs.findDesktopApp(this, uuidString, allApps);
         Set<String> quickIds = DeviceBrowserPrefs.getQuickLaunchAppIds(this, uuidString, allApps, hiddenAppIds);
 
@@ -420,7 +500,17 @@ public class AppView extends Activity implements FileTransferManager.Listener {
                 .append('|').append(filesSupported).append('|').append(showAllApps)
                 .append('|').append(lastRunningAppId).append('|').append(widthDp)
                 .append('|').append(desktopApp != null ? desktopApp.getAppId() : -1)
-                .append('|').append(artCache.size());
+                .append('|').append(artCache.size())
+                .append('|').append(displayModesConfirmed)
+                .append('|').append(showModeSelector)
+                .append('|').append(extendAvailable)
+                .append('|').append(secondaryAvailable)
+                .append('|').append(effectiveDisplayMode)
+                .append('|').append(primaryActive)
+                .append('|').append(primaryViewers)
+                .append('|').append(secondaryActive)
+                .append('|').append(secondaryViewers)
+                .append('|').append(primaryW).append('x').append(primaryH);
         for (NvApp app : displayedApps) {
             sig.append(',').append(app.getAppId()).append(':').append(hiddenAppIds.contains(app.getAppId()));
         }
@@ -442,7 +532,7 @@ public class AppView extends Activity implements FileTransferManager.Listener {
         int divider = SideLanternTheme.divider(this);
         int blue = SideLanternTheme.accentBlue(this);
 
-        // Top Bar: Back, Status Pill, Host Name, More (...), Stream Settings (Gear)
+        // Slim Top Bar: Back, Compact Status Dot, Host Name, More (···)
         LinearLayout topBar = new LinearLayout(this);
         topBar.setOrientation(LinearLayout.HORIZONTAL);
         topBar.setGravity(Gravity.CENTER_VERTICAL);
@@ -460,15 +550,15 @@ public class AppView extends Activity implements FileTransferManager.Listener {
         backBtn.setOnClickListener(v -> finish());
         TvFocusHelper.applyFocusRing(backBtn, 10f);
         TvFocusHelper.setFocusKey(backBtn, "btn:back");
-        backBtn.setNextFocusRightId(R.id.sl_appview_settings_btn);
+        backBtn.setNextFocusRightId(R.id.sl_appview_more_btn);
         availableFocusKeys.add("btn:back");
         topBar.addView(backBtn, new LinearLayout.LayoutParams(dp(40), dp(44)));
 
-        LinearLayout statusPill = createStatusPill(state);
-        LinearLayout.LayoutParams pillLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        pillLp.rightMargin = dp(10);
-        topBar.addView(statusPill, pillLp);
+        View statusDot = createStatusDot(state);
+        LinearLayout.LayoutParams dotLp = new LinearLayout.LayoutParams(dp(9), dp(9));
+        dotLp.leftMargin = dp(2);
+        dotLp.rightMargin = dp(9);
+        topBar.addView(statusDot, dotLp);
 
         TextView nameTv = new TextView(this);
         nameTv.setText(name != null ? name : "");
@@ -479,25 +569,6 @@ public class AppView extends Activity implements FileTransferManager.Listener {
         nameTv.setEllipsize(TextUtils.TruncateAt.END);
         topBar.addView(nameTv, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-        ImageButton settingsBtn = new ImageButton(this);
-        settingsBtn.setId(R.id.sl_appview_settings_btn);
-        settingsBtn.setImageResource(R.drawable.ic_settings);
-        settingsBtn.setScaleType(ImageView.ScaleType.FIT_CENTER);
-        settingsBtn.setPadding(dp(10), dp(10), dp(10), dp(10));
-        settingsBtn.setColorFilter(primary);
-        settingsBtn.setBackgroundColor(Color.TRANSPARENT);
-        settingsBtn.setContentDescription(getString(R.string.sl_settings));
-        settingsBtn.setOnClickListener(v -> {
-            LimeLog.info("AppView: opening StreamSettings");
-            startActivity(new Intent(AppView.this, StreamSettings.class));
-        });
-        TvFocusHelper.applyFocusRing(settingsBtn, 10f);
-        TvFocusHelper.setFocusKey(settingsBtn, "btn:settings");
-        settingsBtn.setNextFocusLeftId(R.id.sl_appview_back_btn);
-        settingsBtn.setNextFocusRightId(R.id.sl_appview_more_btn);
-        availableFocusKeys.add("btn:settings");
-        topBar.addView(settingsBtn, new LinearLayout.LayoutParams(dp(44), dp(44)));
-
         ImageButton moreBtn = new ImageButton(this);
         moreBtn.setId(R.id.sl_appview_more_btn);
         moreBtn.setImageResource(R.drawable.ic_sl_more);
@@ -507,26 +578,29 @@ public class AppView extends Activity implements FileTransferManager.Listener {
         moreBtn.setOnClickListener(v -> showHostMoreMenu());
         TvFocusHelper.applyFocusRing(moreBtn, 10f);
         TvFocusHelper.setFocusKey(moreBtn, "btn:more");
-        moreBtn.setNextFocusLeftId(R.id.sl_appview_settings_btn);
+        moreBtn.setNextFocusLeftId(R.id.sl_appview_back_btn);
         availableFocusKeys.add("btn:more");
-        topBar.addView(moreBtn, new LinearLayout.LayoutParams(dp(40), dp(44)));
+        topBar.addView(moreBtn, new LinearLayout.LayoutParams(dp(44), dp(44)));
 
         contentStack.addView(topBar, topLp);
 
-        // Hero Desktop Card
+        // Unified Pine Green Hero Card (single Enter Desktop entry + optional 3-mode selector pill)
         LinearLayout heroCard = new LinearLayout(this);
         heroCard.setOrientation(LinearLayout.VERTICAL);
         heroCard.setBackground(SideLanternTheme.roundedRect(surface, dp(14)));
         TvFocusHelper.allowChildFocusOverflow(heroCard);
 
-        int coverHeight = dp(Math.min(280, Math.max(170, (int) ((widthDp - 36) * 9.0f / 16.0f))));
+        boolean canStreamDesktop = onlinePaired && !allApps.isEmpty();
+        int coverHeight = dp(Math.min(230, Math.max(164, (int) ((widthDp - 36) * 0.48f))));
         FrameLayout coverArea = SideLanternTheme.createFullBleedFrameLayout(this);
-        GradientDrawable coverBg = SideLanternTheme.coverPlaceholderGradient();
+        coverArea.setId(R.id.sl_appview_hero_card);
         float coverRadius = dp(14);
+        GradientDrawable coverBg = SideLanternTheme.pineHeroGradient();
         coverBg.setCornerRadii(new float[]{coverRadius, coverRadius, coverRadius, coverRadius, 0f, 0f, 0f, 0f});
         coverArea.setBackground(coverBg);
         coverArea.setClipToOutline(true);
 
+        boolean isPrimaryMode = StreamModesResponse.MODE_PRIMARY.equals(effectiveDisplayMode);
         Bitmap desktopArt = desktopApp != null ? artCache.get(desktopApp.getAppId()) : null;
         if (desktopArt != null) {
             ImageView coverImg = new ImageView(this);
@@ -536,37 +610,135 @@ public class AppView extends Activity implements FileTransferManager.Listener {
             coverArea.addView(coverImg, new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT, Gravity.FILL));
         } else {
-            ImageView computerImg = new ImageView(this);
-            computerImg.setImageResource(R.drawable.ic_computer);
-            computerImg.setColorFilter(Color.argb(190, 255, 255, 255));
-            coverArea.addView(computerImg, new FrameLayout.LayoutParams(dp(84), dp(84), Gravity.CENTER));
+            ImageView watermark = new ImageView(this);
+            watermark.setImageResource(isPrimaryMode ? R.drawable.ic_computer : R.drawable.ic_sl_display);
+            watermark.setColorFilter(Color.argb(46, 255, 255, 255));
+            FrameLayout.LayoutParams embLp = new FrameLayout.LayoutParams(
+                    dp(72), dp(72), Gravity.CENTER_HORIZONTAL | Gravity.TOP);
+            embLp.topMargin = dp(24);
+            coverArea.addView(watermark, embLp);
         }
 
-        // Bottom scrim + "Enter Desktop >" label
-        View scrim = new View(this);
-        scrim.setBackgroundColor(0x55000000);
-        coverArea.addView(scrim, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(52), Gravity.BOTTOM));
+        // Bottom dark gradient scrim over cover artwork / pine surface for crisp typography
+        View vdScrim = new View(this);
+        GradientDrawable scrimGrad = new GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{0x00000000, desktopArt != null ? 0xCC000000 : 0x7A071A12});
+        vdScrim.setBackground(scrimGrad);
+        coverArea.addView(vdScrim, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(desktopArt != null ? 116 : 104), Gravity.BOTTOM));
 
-        TextView desktopLabel = new TextView(this);
-        int desktopRes = desktopApp != null ? R.string.sl_desktop_enter
+        // Bottom-left title + dynamic subtitle reflecting selected display mode
+        LinearLayout vdTextStack = new LinearLayout(this);
+        vdTextStack.setOrientation(LinearLayout.VERTICAL);
+        vdTextStack.setPadding(dp(18), dp(10), dp(18), dp(16));
+
+        LinearLayout titleRow = new LinearLayout(this);
+        titleRow.setOrientation(LinearLayout.HORIZONTAL);
+        titleRow.setGravity(Gravity.CENTER_VERTICAL);
+
+        TextView heroTitle = new TextView(this);
+        int heroTitleRes = desktopApp != null ? R.string.sl_desktop_enter
                 : (!allApps.isEmpty() ? R.string.sl_desktop_choose : R.string.sl_desktop_unavailable);
-        desktopLabel.setText(getString(desktopRes) + "  ›");
-        desktopLabel.setTextColor(Color.WHITE);
-        desktopLabel.setTextSize(17);
-        desktopLabel.setTypeface(null, Typeface.BOLD);
-        desktopLabel.setGravity(Gravity.CENTER);
-        desktopLabel.setShadowLayer(4f, 0f, 1f, Color.BLACK);
-        coverArea.addView(desktopLabel, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(52), Gravity.BOTTOM));
+        heroTitle.setText(heroTitleRes);
+        heroTitle.setTextColor(Color.WHITE);
+        heroTitle.setTextSize(20);
+        heroTitle.setTypeface(null, Typeface.BOLD);
+        heroTitle.setShadowLayer(4f, 0f, 1f, 0x99000000);
+        titleRow.addView(heroTitle, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        boolean canStreamDesktop = onlinePaired && !allApps.isEmpty();
+        TextView chevron = new TextView(this);
+        chevron.setText("  ›");
+        chevron.setTextColor(0xE6C9EED3);
+        chevron.setTextSize(21);
+        chevron.setTypeface(null, Typeface.BOLD);
+        chevron.setShadowLayer(4f, 0f, 1f, 0x99000000);
+        titleRow.addView(chevron);
+
+        boolean showWatchingBadge =
+                (isPrimaryMode && (primaryActive || secondaryActive))
+                || (StreamModesResponse.MODE_SECONDARY.equals(effectiveDisplayMode)
+                    && (secondaryActive || primaryActive));
+        if (showWatchingBadge) {
+            TextView badge = new TextView(this);
+            badge.setText(R.string.sl_primary_watching_badge);
+            badge.setTextColor(SideLanternTheme.ACCENT_GOLD_DARK);
+            badge.setTextSize(10.5f);
+            badge.setTypeface(null, Typeface.BOLD);
+            badge.setBackground(SideLanternTheme.roundedRectBordered(
+                    0x993D280C, 0x99FFE29E, dp(1), dp(999)));
+            badge.setPadding(dp(8), dp(2), dp(8), dp(2));
+            LinearLayout.LayoutParams badgeLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            badgeLp.leftMargin = dp(10);
+            titleRow.addView(badge, badgeLp);
+        }
+        vdTextStack.addView(titleRow);
+
+        TextView heroSubtitle = new TextView(this);
+        heroSubtitle.setText(buildHeroSubtitle(
+                effectiveDisplayMode, primaryActive, primaryViewers,
+                secondaryActive, secondaryViewers, primaryW, primaryH));
+        heroSubtitle.setTextColor(0xDDE9F4EC);
+        heroSubtitle.setTextSize(12.5f);
+        heroSubtitle.setMaxLines(2);
+        heroSubtitle.setEllipsize(TextUtils.TruncateAt.END);
+        heroSubtitle.setPadding(0, dp(4), 0, 0);
+        if (desktopArt != null) {
+            heroSubtitle.setShadowLayer(3f, 0f, 1f, 0x99000000);
+        }
+        vdTextStack.addView(heroSubtitle);
+
+        coverArea.addView(vdTextStack, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM));
+
+        // Top-right dark-translucent glass mode selector pill (hidden on legacy/primary-only hosts)
+        boolean canSwitchModes = showModeSelector && (extendAvailable || secondaryAvailable);
+        if (canSwitchModes) {
+            TextView modePill = new TextView(this);
+            modePill.setId(R.id.sl_appview_vd_mode_pill);
+            modePill.setText(getDisplayModeLabel(effectiveDisplayMode) + " ▾");
+            modePill.setTextColor(Color.WHITE);
+            modePill.setTextSize(11.5f);
+            modePill.setTypeface(null, Typeface.BOLD);
+            modePill.setPadding(dp(11), dp(6), dp(11), dp(6));
+            int pillBgColor = desktopArt != null ? 0x80000000 : 0x66000000;
+            int pillStrokeColor = desktopArt != null ? 0x66FFFFFF : 0x55FFFFFF;
+            modePill.setBackground(SideLanternTheme.roundedRectBordered(pillBgColor, pillStrokeColor, dp(1), dp(999)));
+
+            FrameLayout pillHitArea = new FrameLayout(this);
+            pillHitArea.setMinimumHeight(dp(48));
+            pillHitArea.setMinimumWidth(dp(48));
+            pillHitArea.setPadding(dp(12), dp(12), dp(12), dp(12));
+            pillHitArea.setFocusable(false);
+            pillHitArea.addView(modePill, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                    Gravity.TOP | Gravity.END));
+
+            FrameLayout.LayoutParams subLp = new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                    Gravity.TOP | Gravity.END);
+            View.OnClickListener openPicker = v -> showDisplayModePicker(
+                    effectiveDisplayMode, extendAvailable, secondaryAvailable, primaryActive, secondaryActive);
+            modePill.setOnClickListener(openPicker);
+            pillHitArea.setOnClickListener(openPicker);
+            TvFocusHelper.applyFocusRing(modePill, 999f);
+            TvFocusHelper.setFocusKey(modePill, "hero:mode_pill");
+            modePill.setNextFocusUpId(R.id.sl_appview_more_btn);
+            modePill.setNextFocusDownId(R.id.sl_appview_hero_card);
+            modePill.setNextFocusLeftId(R.id.sl_appview_hero_card);
+            availableFocusKeys.add("hero:mode_pill");
+            coverArea.addView(pillHitArea, subLp);
+            coverArea.setNextFocusRightId(R.id.sl_appview_vd_mode_pill);
+        }
+
+        coverArea.setOnClickListener(v -> onHeroDesktopClicked());
         coverArea.setEnabled(canStreamDesktop);
         coverArea.setAlpha(canStreamDesktop ? 1.0f : 0.65f);
-        coverArea.setOnClickListener(v -> launchDesktopEntry(StreamModesResponse.MODE_PRIMARY));
         TvFocusHelper.applyFocusRing(coverArea, 14f);
         TvFocusHelper.setFocusKey(coverArea, "hero:desktop");
-        coverArea.setNextFocusUpId(R.id.sl_appview_settings_btn);
+        coverArea.setNextFocusUpId(R.id.sl_appview_more_btn);
         if (canStreamDesktop) {
             availableFocusKeys.add("hero:desktop");
             fallbackFocusKeys.add("hero:desktop");
@@ -575,14 +747,15 @@ public class AppView extends Activity implements FileTransferManager.Listener {
         }
         heroCard.addView(coverArea, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, coverHeight));
 
-        // 3-column feature bar: File Transfer | Virtual Display | All Apps (monochrome vector icons)
+        // Clean 2-column feature strip in ALL modes: File Transfer | Settings
         LinearLayout featureBar = new LinearLayout(this);
         featureBar.setOrientation(LinearLayout.HORIZONTAL);
         featureBar.setGravity(Gravity.CENTER_VERTICAL);
         TvFocusHelper.allowChildFocusOverflow(featureBar);
 
-        LinearLayout filesItem = createFeatureItem(R.drawable.ic_sl_files, getString(R.string.sl_files),
+        LinearLayout filesItem = createFeatureItem(R.drawable.ic_sl_files, getString(R.string.sl_feature_file_transfer),
                 filesSupported, "feat:files", v -> openFileTransfer());
+        filesItem.setNextFocusUpId(R.id.sl_appview_hero_card);
         if (filesSupported) {
             availableFocusKeys.add("feat:files");
             fallbackFocusKeys.add("feat:files");
@@ -590,30 +763,20 @@ public class AppView extends Activity implements FileTransferManager.Listener {
         featureBar.addView(filesItem);
         featureBar.addView(createVerticalDivider(divider));
 
-        LinearLayout displayItem = createFeatureItem(R.drawable.ic_sl_display, getString(R.string.sl_display_modes),
-                canStreamDesktop, "feat:display", v -> showDisplayModePicker());
-        if (canStreamDesktop) {
-            availableFocusKeys.add("feat:display");
-            fallbackFocusKeys.add("feat:display");
-        }
-        featureBar.addView(displayItem);
-        featureBar.addView(createVerticalDivider(divider));
-
-        boolean canToggleApps = !allApps.isEmpty();
-        LinearLayout appsItem = createFeatureItem(R.drawable.ic_sl_apps,
-                getString(showAllApps ? R.string.sl_apps_quick_launch : R.string.sl_apps_all),
-                canToggleApps, "feat:apps", v -> {
-                    showAllApps = !showAllApps;
-                    lastRenderSignature = null;
-                    renderDetail();
+        LinearLayout settingsItem = createFeatureItem(R.drawable.ic_settings,
+                getString(R.string.sl_feature_settings),
+                true, "feat:settings", v -> {
+                    LimeLog.info("AppView: opening StreamSettings");
+                    startActivity(new Intent(AppView.this, StreamSettings.class));
                 });
-        if (canToggleApps) {
-            availableFocusKeys.add("feat:apps");
-            fallbackFocusKeys.add("feat:apps");
-        }
-        featureBar.addView(appsItem);
+        settingsItem.setNextFocusUpId(R.id.sl_appview_hero_card);
+        settingsItem.setContentDescription(getString(R.string.sl_settings));
+        availableFocusKeys.add("feat:settings");
+        fallbackFocusKeys.add("feat:settings");
+        featureBar.addView(settingsItem);
 
-        heroCard.addView(featureBar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(72)));
+        heroCard.addView(featureBar, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(68)));
         LinearLayout.LayoutParams heroLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         heroLp.bottomMargin = dp(24);
@@ -688,7 +851,8 @@ public class AppView extends Activity implements FileTransferManager.Listener {
             }
         }
 
-        fallbackFocusKeys.add("btn:settings");
+        fallbackFocusKeys.add("feat:settings");
+        fallbackFocusKeys.add("btn:more");
         fallbackFocusKeys.add("btn:back");
 
         final String targetFocusKey;
@@ -752,22 +916,363 @@ public class AppView extends Activity implements FileTransferManager.Listener {
         return item;
     }
 
-    private void showDisplayModePicker() {
-        String[] options = new String[]{
-                getString(R.string.sl_secondary_display),
-                getString(R.string.sl_wireless_display)
-        };
-        new AlertDialog.Builder(this)
+    private String getDisplayModeLabel(String mode) {
+        if (StreamModesResponse.MODE_SECONDARY.equals(mode)) {
+            return getString(R.string.sl_mode_secondary_label);
+        }
+        if (StreamModesResponse.MODE_PRIMARY.equals(mode)) {
+            return getString(R.string.sl_mode_primary_label);
+        }
+        return getString(R.string.sl_mode_extend_label);
+    }
+
+    private String buildHeroSubtitle(String mode,
+                                     boolean primaryActive,
+                                     String primaryViewers,
+                                     boolean secondaryActive,
+                                     String secondaryViewers,
+                                     int primaryW,
+                                     int primaryH) {
+        if (StreamModesResponse.MODE_SECONDARY.equals(mode)) {
+            if (primaryActive) {
+                return getString(R.string.sl_mode_secondary_hero_sub_primary_active);
+            }
+            if (secondaryActive) {
+                if (secondaryViewers != null && !secondaryViewers.isEmpty()) {
+                    return getString(R.string.sl_mode_secondary_hero_sub_viewers, secondaryViewers);
+                }
+                return getString(R.string.sl_mode_secondary_hero_sub_generic);
+            }
+            return getString(R.string.sl_mode_secondary_hero_sub);
+        }
+        if (StreamModesResponse.MODE_PRIMARY.equals(mode)) {
+            if (primaryActive) {
+                if (primaryViewers != null && !primaryViewers.isEmpty()) {
+                    return getString(R.string.sl_mode_primary_hero_sub_viewers, primaryViewers);
+                }
+                return getString(R.string.sl_mode_primary_hero_sub_generic);
+            }
+            if (secondaryActive) {
+                return getString(R.string.sl_mode_primary_hero_sub_secondary_active);
+            }
+            String base = getString(R.string.sl_mode_primary_hero_sub);
+            if (primaryW > 0 && primaryH > 0) {
+                return base + " · " + primaryW + "×" + primaryH;
+            }
+            return base;
+        }
+        return getString(R.string.sl_mode_extend_hero_sub);
+    }
+
+    private void showDisplayModePicker(String currentMode,
+                                       boolean extendAvailable,
+                                       boolean secondaryAvailable,
+                                       boolean primaryActive,
+                                       boolean secondaryActive) {
+        LinearLayout list = new LinearLayout(this);
+        list.setOrientation(LinearLayout.VERTICAL);
+        list.setPadding(dp(16), dp(8), dp(16), dp(8));
+        final AlertDialog[] holder = new AlertDialog[1];
+
+        // Exact order: 1. 无线副屏 (extend), 2. 只看副屏 (secondary), 3. 主屏 (primary)
+        if (extendAvailable) {
+            list.addView(createModeOptionView(
+                    getString(R.string.sl_mode_extend_label),
+                    getString(R.string.sl_mode_extend_picker_sub),
+                    StreamModesResponse.MODE_EXTEND.equals(currentMode),
+                    () -> selectDisplayMode(holder[0], StreamModesResponse.MODE_EXTEND)));
+        }
+        if (secondaryAvailable) {
+            String secondarySub = getString(R.string.sl_mode_secondary_picker_sub)
+                    + (secondaryActive ? getString(R.string.sl_mode_primary_watching_suffix) : "");
+            list.addView(createModeOptionView(
+                    getString(R.string.sl_mode_secondary_label),
+                    secondarySub,
+                    StreamModesResponse.MODE_SECONDARY.equals(currentMode),
+                    () -> selectDisplayMode(holder[0], StreamModesResponse.MODE_SECONDARY)));
+        }
+        String primarySub = getString(R.string.sl_mode_primary_picker_sub)
+                + (primaryActive ? getString(R.string.sl_mode_primary_watching_suffix) : "");
+        list.addView(createModeOptionView(
+                getString(R.string.sl_mode_primary_label),
+                primarySub,
+                StreamModesResponse.MODE_PRIMARY.equals(currentMode),
+                () -> selectDisplayMode(holder[0], StreamModesResponse.MODE_PRIMARY)));
+
+        AlertDialog dialog = new AlertDialog.Builder(this)
                 .setTitle(R.string.sl_display_modes_title)
-                .setItems(options, (d, which) -> {
-                    if (which == 0) {
-                        launchDesktopEntry(StreamModesResponse.MODE_SECONDARY);
-                    } else if (which == 1) {
-                        launchDesktopEntry(StreamModesResponse.MODE_EXTEND);
-                    }
-                })
+                .setView(list)
                 .setNegativeButton(R.string.sl_cancel, null)
-                .show();
+                .create();
+        holder[0] = dialog;
+        dialog.show();
+    }
+
+    private void selectDisplayMode(AlertDialog dialog, String mode) {
+        if (dialog != null) {
+            dialog.dismiss();
+        }
+        DeviceBrowserPrefs.setSelectedDisplayMode(AppView.this, uuidString, mode);
+        lastRenderSignature = null;
+        renderDetail();
+    }
+
+    private View createModeOptionView(String title, String subtitle, boolean selected, Runnable action) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(dp(14), dp(12), dp(14), dp(12));
+        int bg = SideLanternTheme.secondarySurface(this);
+        if (selected) {
+            row.setBackground(SideLanternTheme.roundedRectBordered(
+                    SideLanternTheme.withAlpha(SideLanternTheme.accent(this), SideLanternTheme.isDarkMode(this) ? 40 : 22),
+                    SideLanternTheme.accent(this), dp(1), dp(10)));
+        } else {
+            row.setBackground(SideLanternTheme.roundedRect(bg, dp(10)));
+        }
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.bottomMargin = dp(8);
+        row.setLayoutParams(lp);
+
+        LinearLayout textCol = new LinearLayout(this);
+        textCol.setOrientation(LinearLayout.VERTICAL);
+
+        TextView titleTv = new TextView(this);
+        titleTv.setText(title);
+        titleTv.setTextColor(selected ? SideLanternTheme.accent(this) : SideLanternTheme.textPrimary(this));
+        titleTv.setTextSize(15);
+        titleTv.setTypeface(null, Typeface.BOLD);
+        textCol.addView(titleTv);
+
+        if (subtitle != null && !subtitle.isEmpty()) {
+            TextView subTv = new TextView(this);
+            subTv.setText(subtitle);
+            subTv.setTextColor(SideLanternTheme.textSecondary(this));
+            subTv.setTextSize(12);
+            subTv.setPadding(0, dp(3), 0, 0);
+            textCol.addView(subTv);
+        }
+        row.addView(textCol, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        if (selected) {
+            TextView check = new TextView(this);
+            check.setText("✓");
+            check.setTextColor(SideLanternTheme.accent(this));
+            check.setTextSize(16);
+            check.setTypeface(null, Typeface.BOLD);
+            check.setPadding(dp(10), 0, 0, 0);
+            row.addView(check);
+        }
+
+        row.setOnClickListener(v -> action.run());
+        TvFocusHelper.applyFocusRing(row, 10f);
+        return row;
+    }
+
+    private void onHeroDesktopClicked() {
+        if (computer == null || managerBinder == null || allApps.isEmpty()) return;
+        if (needsStreamModesProbeBeforeLaunch()) {
+            runWithFreshStreamModes(this::dispatchHeroDesktopWithFreshModes);
+            return;
+        }
+        dispatchHeroDesktopWithFreshModes();
+    }
+
+    private void dispatchHeroDesktopWithFreshModes() {
+        if (computer == null || managerBinder == null || allApps.isEmpty()) return;
+        boolean displayModesConfirmed = streamModes != null && streamModes.supportsDisplayModes();
+        boolean extendAvailable = displayModesConfirmed && streamModes.isModeAvailable(StreamModesResponse.MODE_EXTEND);
+        boolean secondaryAvailable = displayModesConfirmed && streamModes.isModeAvailable(StreamModesResponse.MODE_SECONDARY);
+        boolean primaryActive = displayModesConfirmed && streamModes.isPrimaryActive();
+        boolean secondaryActive = displayModesConfirmed && streamModes.isSecondaryActive();
+        String selectedMode = DeviceBrowserPrefs.getSelectedDisplayMode(this, uuidString);
+
+        DeviceBrowserPrefs.StreamLaunchDecision decision = DeviceBrowserPrefs.resolveStreamLaunchDecision(
+                selectedMode, true, displayModesConfirmed, extendAvailable, secondaryAvailable,
+                primaryActive, secondaryActive);
+
+        if (decision.action == DeviceBrowserPrefs.StreamLaunchDecision.Action.GUARD_SECONDARY_WHILE_PRIMARY_ACTIVE) {
+            showSecondaryGuardDialog(extendAvailable,
+                    () -> launchDesktopEntry(StreamModesResponse.MODE_EXTEND, true, null),
+                    () -> launchDesktopEntry(StreamModesResponse.MODE_PRIMARY, true, StreamModesResponse.JOIN_POLICY_JOIN));
+            return;
+        }
+        if (decision.action == DeviceBrowserPrefs.StreamLaunchDecision.Action.GUARD_PRIMARY_WHILE_SECONDARY_ACTIVE) {
+            showPrimaryBlockedBySecondaryDialog(extendAvailable,
+                    () -> launchDesktopEntry(StreamModesResponse.MODE_EXTEND, true, null),
+                    () -> launchDesktopEntry(StreamModesResponse.MODE_SECONDARY, true, StreamModesResponse.JOIN_POLICY_JOIN));
+            return;
+        }
+        if (decision.action == DeviceBrowserPrefs.StreamLaunchDecision.Action.PRIMARY_CONFLICT) {
+            showPrimaryConflictDialog(extendAvailable,
+                    () -> launchDesktopEntry(StreamModesResponse.MODE_PRIMARY, true, StreamModesResponse.JOIN_POLICY_JOIN),
+                    () -> launchDesktopEntry(StreamModesResponse.MODE_EXTEND, true, null),
+                    () -> launchDesktopEntry(StreamModesResponse.MODE_PRIMARY, true, StreamModesResponse.JOIN_POLICY_TAKEOVER));
+            return;
+        }
+        if (decision.action == DeviceBrowserPrefs.StreamLaunchDecision.Action.SECONDARY_CONFLICT) {
+            showSecondaryConflictDialog(extendAvailable,
+                    () -> launchDesktopEntry(StreamModesResponse.MODE_SECONDARY, true, StreamModesResponse.JOIN_POLICY_JOIN),
+                    () -> launchDesktopEntry(StreamModesResponse.MODE_EXTEND, true, null),
+                    () -> launchDesktopEntry(StreamModesResponse.MODE_SECONDARY, true, StreamModesResponse.JOIN_POLICY_TAKEOVER));
+            return;
+        }
+        launchDesktopEntry(decision.mode, decision.resumeAnyRunningSession, null);
+    }
+
+    private void showSecondaryGuardDialog(boolean extendAvailable,
+                                          Runnable onUseWireless,
+                                          Runnable onJoinPrimary) {
+        int msgRes = extendAvailable
+                ? R.string.sl_vd_secondary_guard_msg
+                : R.string.sl_vd_secondary_guard_msg_no_extend;
+        AlertDialog.Builder builder = new AlertDialog.Builder(this)
+                .setTitle(R.string.sl_vd_secondary_guard_title)
+                .setMessage(msgRes)
+                .setNegativeButton(R.string.sl_cancel, null);
+        if (extendAvailable && onUseWireless != null) {
+            builder.setPositiveButton(R.string.sl_mode_use_wireless, (d, which) -> onUseWireless.run());
+        }
+        if (onJoinPrimary != null) {
+            builder.setNeutralButton(R.string.sl_secondary_guard_join_primary, (d, which) -> onJoinPrimary.run());
+        }
+        builder.show();
+    }
+
+    private void showPrimaryBlockedBySecondaryDialog(boolean extendAvailable,
+                                                     Runnable onUseWireless,
+                                                     Runnable onJoinSecondary) {
+        int msgRes = extendAvailable
+                ? R.string.sl_primary_blocked_secondary_msg
+                : R.string.sl_primary_blocked_secondary_msg_no_extend;
+        AlertDialog.Builder builder = new AlertDialog.Builder(this)
+                .setTitle(R.string.sl_primary_blocked_secondary_title)
+                .setMessage(msgRes)
+                .setNegativeButton(R.string.sl_cancel, null);
+        if (extendAvailable && onUseWireless != null) {
+            builder.setPositiveButton(R.string.sl_mode_use_wireless, (d, which) -> onUseWireless.run());
+        }
+        if (onJoinSecondary != null) {
+            builder.setNeutralButton(R.string.sl_secondary_conflict_join, (d, which) -> onJoinSecondary.run());
+        }
+        builder.show();
+    }
+
+    private void showPrimaryConflictDialog(boolean extendAvailable,
+                                           Runnable onJoin,
+                                           Runnable onUseWireless,
+                                           Runnable onTakeover) {
+        showSharedModeConflictDialog(
+                R.string.sl_primary_conflict_title,
+                R.string.sl_primary_conflict_join,
+                R.string.sl_primary_conflict_join_sub,
+                R.string.sl_primary_conflict_takeover,
+                extendAvailable,
+                onJoin,
+                onUseWireless,
+                onTakeover);
+    }
+
+    private void showSecondaryConflictDialog(boolean extendAvailable,
+                                             Runnable onJoin,
+                                             Runnable onUseWireless,
+                                             Runnable onTakeover) {
+        showSharedModeConflictDialog(
+                R.string.sl_secondary_conflict_title,
+                R.string.sl_secondary_conflict_join,
+                R.string.sl_secondary_conflict_join_sub,
+                R.string.sl_secondary_conflict_takeover,
+                extendAvailable,
+                onJoin,
+                onUseWireless,
+                onTakeover);
+    }
+
+    private void showSharedModeConflictDialog(int titleRes,
+                                              int joinTitleRes,
+                                              int joinSubRes,
+                                              int takeoverTitleRes,
+                                              boolean extendAvailable,
+                                              Runnable onJoin,
+                                              Runnable onUseWireless,
+                                              Runnable onTakeover) {
+        LinearLayout list = new LinearLayout(this);
+        list.setOrientation(LinearLayout.VERTICAL);
+        list.setPadding(dp(16), dp(8), dp(16), dp(8));
+
+        final AlertDialog[] holder = new AlertDialog[1];
+
+        View joinItem = createConflictOptionView(
+                getString(joinTitleRes),
+                getString(joinSubRes),
+                SideLanternTheme.textPrimary(this),
+                () -> {
+                    if (holder[0] != null) holder[0].dismiss();
+                    if (onJoin != null) onJoin.run();
+                });
+        list.addView(joinItem);
+
+        if (extendAvailable && onUseWireless != null) {
+            View vdItem = createConflictOptionView(
+                    getString(R.string.sl_primary_conflict_use_wireless),
+                    getString(R.string.sl_mode_extend_picker_sub),
+                    SideLanternTheme.accent(this),
+                    () -> {
+                        if (holder[0] != null) holder[0].dismiss();
+                        onUseWireless.run();
+                    });
+            list.addView(vdItem);
+        }
+
+        View takeoverItem = createConflictOptionView(
+                getString(takeoverTitleRes),
+                null,
+                SideLanternTheme.dangerRed(this),
+                () -> {
+                    if (holder[0] != null) holder[0].dismiss();
+                    if (onTakeover != null) onTakeover.run();
+                });
+        list.addView(takeoverItem);
+
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle(titleRes)
+                .setView(list)
+                .setNegativeButton(R.string.sl_cancel, null)
+                .create();
+        holder[0] = dialog;
+        dialog.show();
+    }
+
+    private View createConflictOptionView(String title, String subtitle, int titleColor, Runnable action) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.VERTICAL);
+        row.setPadding(dp(14), dp(12), dp(14), dp(12));
+        row.setBackground(SideLanternTheme.roundedRect(SideLanternTheme.secondarySurface(this), dp(10)));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.bottomMargin = dp(8);
+        row.setLayoutParams(lp);
+
+        TextView titleTv = new TextView(this);
+        titleTv.setText(title);
+        titleTv.setTextColor(titleColor);
+        titleTv.setTextSize(15);
+        titleTv.setTypeface(null, Typeface.BOLD);
+        row.addView(titleTv);
+
+        if (subtitle != null && !subtitle.isEmpty()) {
+            TextView subTv = new TextView(this);
+            subTv.setText(subtitle);
+            subTv.setTextColor(SideLanternTheme.textSecondary(this));
+            subTv.setTextSize(12);
+            subTv.setPadding(0, dp(3), 0, 0);
+            row.addView(subTv);
+        }
+
+        row.setOnClickListener(v -> action.run());
+        TvFocusHelper.applyFocusRing(row, 10f);
+        return row;
     }
 
     private View createVerticalDivider(int color) {
@@ -778,28 +1283,15 @@ public class AppView extends Activity implements FileTransferManager.Listener {
         return v;
     }
 
-    private LinearLayout createStatusPill(ComputerDetails.State state) {
-        LinearLayout pill = new LinearLayout(this);
-        pill.setOrientation(LinearLayout.HORIZONTAL);
-        pill.setGravity(Gravity.CENTER_VERTICAL);
-        pill.setBackground(SideLanternTheme.roundedRect(0xB8000000, dp(12)));
-        pill.setPadding(dp(8), dp(4), dp(9), dp(4));
-
+    private View createStatusDot(ComputerDetails.State state) {
         View dot = new View(this);
-        int dotColor = state == ComputerDetails.State.ONLINE ? SideLanternTheme.STATUS_GREEN
+        int dotColor = state == ComputerDetails.State.ONLINE ? SideLanternTheme.STATUS_GREEN_BRIGHT
                 : (state == ComputerDetails.State.OFFLINE ? SideLanternTheme.STATUS_GRAY : SideLanternTheme.STATUS_ORANGE);
-        dot.setBackground(SideLanternTheme.roundedRect(dotColor, dp(4)));
-        LinearLayout.LayoutParams dotLp = new LinearLayout.LayoutParams(dp(8), dp(8));
-        dotLp.rightMargin = dp(5);
-        pill.addView(dot, dotLp);
-
-        TextView tv = new TextView(this);
-        tv.setText(state == ComputerDetails.State.ONLINE ? R.string.sl_online
-                : (state == ComputerDetails.State.OFFLINE ? R.string.sl_offline : R.string.sl_connecting));
-        tv.setTextColor(Color.WHITE);
-        tv.setTextSize(11);
-        pill.addView(tv);
-        return pill;
+        dot.setBackground(SideLanternTheme.roundedRect(dotColor, dp(999)));
+        int descRes = state == ComputerDetails.State.ONLINE ? R.string.sl_online
+                : (state == ComputerDetails.State.OFFLINE ? R.string.sl_offline : R.string.sl_connecting);
+        dot.setContentDescription(getString(descRes));
+        return dot;
     }
 
     private View createAppCard(final NvApp app, boolean onlinePaired) {
@@ -868,11 +1360,11 @@ public class AppView extends Activity implements FileTransferManager.Listener {
         return card;
     }
 
-    private void launchDesktopEntry(final String mode) {
+    private void launchDesktopEntry(final String mode, final boolean resumeAnyRunningSession, final String joinPolicy) {
         if (computer == null || managerBinder == null || allApps.isEmpty()) return;
         NvApp desktop = DeviceBrowserPrefs.findDesktopApp(this, uuidString, allApps);
         if (desktop != null) {
-            startDesktopWithMode(desktop, mode);
+            startDesktopWithMode(desktop, mode, resumeAnyRunningSession, joinPolicy);
             return;
         }
         String[] names = new String[allApps.size()];
@@ -886,63 +1378,155 @@ public class AppView extends Activity implements FileTransferManager.Listener {
                     DeviceBrowserPrefs.setDesktopApp(AppView.this, uuidString, chosen);
                     lastRenderSignature = null;
                     renderDetail();
-                    startDesktopWithMode(chosen, mode);
+                    startDesktopWithMode(chosen, mode, resumeAnyRunningSession, joinPolicy);
                 })
                 .setNegativeButton(R.string.sl_cancel, null)
                 .show();
     }
 
-    private void startDesktopWithMode(NvApp desktopApp, String mode) {
+    private void startDesktopWithMode(NvApp desktopApp, String mode, boolean resumeAnyRunningSession, String joinPolicy) {
         String displayName = desktopApp.getAppName();
         if (StreamModesResponse.MODE_SECONDARY.equals(mode)) {
-            displayName = getString(R.string.sl_secondary_display);
+            displayName = getString(R.string.sl_mode_secondary_label);
         } else if (StreamModesResponse.MODE_EXTEND.equals(mode)) {
-            displayName = getString(R.string.sl_wireless_display);
+            displayName = getString(R.string.sl_mode_extend_label);
         }
         NvApp launchApp = new NvApp(displayName, desktopApp.getAppId(), desktopApp.isHdrSupported());
         // Desktop & display mode entries connect immediately and resume any running session without quitting it.
-        ServerHelper.doStart(this, launchApp, computer, managerBinder, mode, true);
+        ServerHelper.doStart(this, launchApp, computer, managerBinder, mode,
+                resumeAnyRunningSession || StreamModesResponse.MODE_EXTEND.equals(mode), joinPolicy);
     }
 
     private void onAppClicked(NvApp app) {
         if (computer == null || managerBinder == null) return;
+        if (needsStreamModesProbeBeforeLaunch()) {
+            runWithFreshStreamModes(() -> dispatchAppLaunchWithFreshModes(app, false, false));
+            return;
+        }
+        dispatchAppLaunchWithFreshModes(app, false, false);
+    }
+
+    private void launchAppFromMenu(NvApp app, boolean confirmQuitOtherAppWhenIdlePrimary) {
+        if (computer == null || managerBinder == null) return;
+        if (needsStreamModesProbeBeforeLaunch()) {
+            runWithFreshStreamModes(() -> dispatchAppLaunchWithFreshModes(app, true, confirmQuitOtherAppWhenIdlePrimary));
+            return;
+        }
+        dispatchAppLaunchWithFreshModes(app, true, confirmQuitOtherAppWhenIdlePrimary);
+    }
+
+    private void dispatchAppLaunchWithFreshModes(NvApp app, boolean fromMenu, boolean confirmQuitOtherAppWhenIdlePrimary) {
+        if (computer == null || managerBinder == null) return;
         NvApp desktop = DeviceBrowserPrefs.findDesktopApp(this, uuidString, allApps);
         boolean isDesktop = desktop != null && desktop.getAppId() == app.getAppId();
-        if (lastRunningAppId != 0 && !isDesktop) {
+        boolean displayModesConfirmed = streamModes != null && streamModes.supportsDisplayModes();
+        boolean extendAvailable = displayModesConfirmed && streamModes.isModeAvailable(StreamModesResponse.MODE_EXTEND);
+        boolean secondaryAvailable = displayModesConfirmed && streamModes.isModeAvailable(StreamModesResponse.MODE_SECONDARY);
+        boolean primaryActive = displayModesConfirmed && streamModes.isPrimaryActive();
+        boolean secondaryActive = displayModesConfirmed && streamModes.isSecondaryActive();
+        String selectedMode = DeviceBrowserPrefs.getSelectedDisplayMode(this, uuidString);
+
+        DeviceBrowserPrefs.StreamLaunchDecision decision = DeviceBrowserPrefs.resolveStreamLaunchDecision(
+                selectedMode, isDesktop, displayModesConfirmed, extendAvailable, secondaryAvailable,
+                primaryActive, secondaryActive);
+
+        if (decision.action == DeviceBrowserPrefs.StreamLaunchDecision.Action.GUARD_SECONDARY_WHILE_PRIMARY_ACTIVE) {
+            showSecondaryGuardDialog(extendAvailable,
+                    () -> ServerHelper.doStart(AppView.this, app, computer, managerBinder,
+                            StreamModesResponse.MODE_EXTEND, true, null),
+                    () -> ServerHelper.doStart(AppView.this, app, computer, managerBinder,
+                            StreamModesResponse.MODE_PRIMARY, true, StreamModesResponse.JOIN_POLICY_JOIN));
+            return;
+        }
+        if (decision.action == DeviceBrowserPrefs.StreamLaunchDecision.Action.GUARD_PRIMARY_WHILE_SECONDARY_ACTIVE) {
+            showPrimaryBlockedBySecondaryDialog(extendAvailable,
+                    () -> ServerHelper.doStart(AppView.this, app, computer, managerBinder,
+                            StreamModesResponse.MODE_EXTEND, true, null),
+                    () -> ServerHelper.doStart(AppView.this, app, computer, managerBinder,
+                            StreamModesResponse.MODE_SECONDARY, true, StreamModesResponse.JOIN_POLICY_JOIN));
+            return;
+        }
+        if (decision.action == DeviceBrowserPrefs.StreamLaunchDecision.Action.PRIMARY_CONFLICT) {
+            showPrimaryConflictDialog(extendAvailable,
+                    () -> ServerHelper.doStart(AppView.this, app, computer, managerBinder,
+                            StreamModesResponse.MODE_PRIMARY, true, StreamModesResponse.JOIN_POLICY_JOIN),
+                    () -> ServerHelper.doStart(AppView.this, app, computer, managerBinder,
+                            StreamModesResponse.MODE_EXTEND, true, null),
+                    () -> ServerHelper.doStart(AppView.this, app, computer, managerBinder,
+                            StreamModesResponse.MODE_PRIMARY, true, StreamModesResponse.JOIN_POLICY_TAKEOVER));
+            return;
+        }
+        if (decision.action == DeviceBrowserPrefs.StreamLaunchDecision.Action.SECONDARY_CONFLICT) {
+            showSecondaryConflictDialog(extendAvailable,
+                    () -> ServerHelper.doStart(AppView.this, app, computer, managerBinder,
+                            StreamModesResponse.MODE_SECONDARY, true, StreamModesResponse.JOIN_POLICY_JOIN),
+                    () -> ServerHelper.doStart(AppView.this, app, computer, managerBinder,
+                            StreamModesResponse.MODE_EXTEND, true, null),
+                    () -> ServerHelper.doStart(AppView.this, app, computer, managerBinder,
+                            StreamModesResponse.MODE_SECONDARY, true, StreamModesResponse.JOIN_POLICY_TAKEOVER));
+            return;
+        }
+
+        boolean resumeAny = decision.resumeAnyRunningSession
+                || StreamModesResponse.MODE_EXTEND.equals(decision.mode)
+                || (fromMenu && lastRunningAppId == app.getAppId());
+
+        if (confirmQuitOtherAppWhenIdlePrimary && lastRunningAppId != 0 && lastRunningAppId != app.getAppId()
+                && !resumeAny) {
+            confirmQuitForHostSessions(() -> ServerHelper.doStart(AppView.this, app, computer, managerBinder,
+                    decision.mode, false, null));
+            return;
+        }
+
+        if (!fromMenu && lastRunningAppId != 0 && !isDesktop && !resumeAny) {
             showAppActionMenu(app);
         } else {
-            ServerHelper.doStart(this, app, computer, managerBinder, StreamModesResponse.MODE_PRIMARY, isDesktop);
+            ServerHelper.doStart(this, app, computer, managerBinder, decision.mode, resumeAny, null);
         }
+    }
+
+    private void confirmQuitForHostSessions(final Runnable onConfirm) {
+        if (streamModes != null && streamModes.hasAnyActiveSession()) {
+            new AlertDialog.Builder(this)
+                    .setMessage(R.string.sl_quit_active_sessions_warning)
+                    .setPositiveButton(R.string.yes, (d, which) -> {
+                        if (onConfirm != null) {
+                            onConfirm.run();
+                        }
+                    })
+                    .setNegativeButton(R.string.no, null)
+                    .show();
+            return;
+        }
+        UiHelper.displayQuitConfirmationDialog(this, onConfirm, null);
     }
 
     private void showAppActionMenu(final NvApp app) {
         if (activeAppMenu != null && activeAppMenu.isShowing()) {
             return;
         }
-        final boolean isHidden = hiddenAppIds.contains(app.getAppId());
         List<String> labels = new ArrayList<>();
         List<Runnable> actions = new ArrayList<>();
 
         if (lastRunningAppId != 0) {
             if (lastRunningAppId == app.getAppId()) {
                 labels.add(getString(R.string.applist_menu_resume));
-                actions.add(() -> ServerHelper.doStart(AppView.this, app, computer, managerBinder));
+                actions.add(() -> launchAppFromMenu(app, false));
                 labels.add(getString(R.string.applist_menu_quit));
-                actions.add(() -> UiHelper.displayQuitConfirmationDialog(AppView.this, () -> {
+                actions.add(() -> confirmQuitForHostSessions(() -> {
                     suspendGridUpdates = true;
                     ServerHelper.doQuit(AppView.this, computer, app, managerBinder, () -> {
                         suspendGridUpdates = false;
                         if (poller != null) poller.pollNow();
                     });
-                }, null));
+                }));
             } else {
                 labels.add(getString(R.string.applist_menu_quit_and_start));
-                actions.add(() -> UiHelper.displayQuitConfirmationDialog(AppView.this,
-                        () -> ServerHelper.doStart(AppView.this, app, computer, managerBinder), null));
+                actions.add(() -> launchAppFromMenu(app, true));
             }
         } else {
             labels.add(getString(R.string.applist_menu_resume));
-            actions.add(() -> ServerHelper.doStart(AppView.this, app, computer, managerBinder));
+            actions.add(() -> onAppClicked(app));
         }
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && artCache.containsKey(app.getAppId())) {
@@ -1014,6 +1598,15 @@ public class AppView extends Activity implements FileTransferManager.Listener {
 
         boolean onlinePaired = computer.state == ComputerDetails.State.ONLINE
                 && computer.pairState == PairingManager.PairState.PAIRED;
+
+        if (!allApps.isEmpty()) {
+            labels.add(getString(showAllApps ? R.string.sl_apps_quick_launch : R.string.sl_feature_all_apps));
+            actions.add(() -> {
+                showAllApps = !showAllApps;
+                lastRenderSignature = null;
+                renderDetail();
+            });
+        }
 
         if (onlinePaired && managerBinder != null) {
             labels.add(getString(R.string.pcview_menu_unpair_pc));
@@ -1103,6 +1696,7 @@ public class AppView extends Activity implements FileTransferManager.Listener {
         tailscaleState = ts.getState();
         ts.addListener(tailscaleListener);
         warmupCurrentHostIfTailscale();
+        probeStreamModesAsync(false);
         startComputerUpdates();
         int currentOrientation = getResources().getConfiguration().orientation;
         if (StreamOrientationHelper.needsOrientationReconcile(currentOrientation, lastRenderedOrientation)) {
@@ -1121,8 +1715,138 @@ public class AppView extends Activity implements FileTransferManager.Listener {
     protected void onPause() {
         super.onPause();
         inForeground = false;
+        clearPendingStreamModesWaiters();
         TailscaleManager.getInstance(this).removeListener(tailscaleListener);
         stopComputerUpdates();
+    }
+
+    private boolean needsStreamModesProbeBeforeLaunch() {
+        return computer != null
+                && !computer.nvidiaServer
+                && computer.state == ComputerDetails.State.ONLINE
+                && computer.pairState == PairingManager.PairState.PAIRED
+                && streamModes == null;
+    }
+
+    private void runWithFreshStreamModes(final Runnable onReady) {
+        if (!needsStreamModesProbeBeforeLaunch()) {
+            if (onReady != null) {
+                onReady.run();
+            }
+            return;
+        }
+        dismissStreamModesProbeSpinner();
+        streamModesProbeSpinner = SpinnerDialog.displayDialog(
+                this,
+                getString(R.string.sl_display_modes),
+                getString(R.string.sl_checking_display_modes),
+                false);
+        probeStreamModesAsync(true, probed -> {
+            dismissStreamModesProbeSpinner();
+            if (isFinishing() || isDestroyed()) {
+                return;
+            }
+            if (probed == null || probed.getHttpStatusCode() == 0) {
+                Toast.makeText(AppView.this, R.string.sl_target_error_discovery, Toast.LENGTH_SHORT).show();
+                return;
+            }
+            if (onReady != null) {
+                onReady.run();
+            }
+        });
+    }
+
+    private void dismissStreamModesProbeSpinner() {
+        if (streamModesProbeSpinner != null) {
+            streamModesProbeSpinner.dismiss();
+            streamModesProbeSpinner = null;
+        }
+    }
+
+    private void clearPendingStreamModesWaiters() {
+        synchronized (this) {
+            streamModesWaiters.clear();
+        }
+        dismissStreamModesProbeSpinner();
+    }
+
+    private void probeStreamModesAsync(boolean force) {
+        probeStreamModesAsync(force, null);
+    }
+
+    private void probeStreamModesAsync(boolean force, StreamModesCallback callback) {
+        final ComputerDetails host = computer;
+        final ComputerManagerService.ComputerManagerBinder binder = managerBinder;
+        if (host == null || binder == null
+                || host.state != ComputerDetails.State.ONLINE
+                || host.pairState != PairingManager.PairState.PAIRED
+                || host.activeAddress == null
+                || host.nvidiaServer) {
+            if (callback != null) {
+                runOnUiThread(() -> callback.onComplete(null));
+            }
+            return;
+        }
+        long now = android.os.SystemClock.elapsedRealtime();
+        synchronized (this) {
+            if (callback != null) {
+                streamModesWaiters.add(callback);
+            }
+            if (streamModesProbeInFlight) {
+                return;
+            }
+            if (!force && lastStreamModesProbeMs > 0 && (now - lastStreamModesProbeMs) < STREAM_MODES_PROBE_INTERVAL_MS) {
+                if (callback != null) {
+                    streamModesWaiters.remove(callback);
+                    final StreamModesResponse cached = streamModes;
+                    runOnUiThread(() -> callback.onComplete(cached));
+                }
+                return;
+            }
+            streamModesProbeInFlight = true;
+            lastStreamModesProbeMs = now;
+        }
+        final Context appContext = getApplicationContext();
+        final String targetUuid = host.uuid;
+        final ComputerDetails.AddressTuple activeAddress = host.activeAddress;
+        final int httpsPort = host.httpsPort;
+        final String uniqueId = binder.getUniqueId();
+        final java.security.cert.X509Certificate serverCert = host.serverCert;
+        new Thread(() -> {
+            StreamModesResponse result = null;
+            try {
+                NvHTTP http = new NvHTTP(
+                        appContext,
+                        activeAddress,
+                        httpsPort,
+                        uniqueId,
+                        serverCert,
+                        PlatformBinding.getCryptoProvider(appContext));
+                result = http.getStreamModes();
+            } catch (Exception ignored) {
+            }
+            final List<StreamModesCallback> waiters;
+            synchronized (AppView.this) {
+                streamModesProbeInFlight = false;
+                waiters = new ArrayList<>(streamModesWaiters);
+                streamModesWaiters.clear();
+            }
+            final StreamModesResponse probed = result;
+            final boolean hasValidHttp = probed != null && probed.getHttpStatusCode() != 0;
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) {
+                    return;
+                }
+                if (hasValidHttp && (targetUuid == null || uuidString == null || targetUuid.equalsIgnoreCase(uuidString))) {
+                    streamModes = probed;
+                    lastRenderSignature = null;
+                    renderDetail();
+                }
+                for (StreamModesCallback waiter : waiters) {
+                    waiter.onComplete(hasValidHttp ? probed : null);
+                }
+            });
+        }, "StreamModesProbe").start();
     }
 
     private void warmupCurrentHostIfTailscale() {
@@ -1174,6 +1898,7 @@ public class AppView extends Activity implements FileTransferManager.Listener {
     @Override
     protected void onDestroy() {
         super.onDestroy();
+        clearPendingStreamModesWaiters();
         SpinnerDialog.closeDialogs(this);
         Dialog.closeDialogs();
         if (fileTransferManager != null) {
