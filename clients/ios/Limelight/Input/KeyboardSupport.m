@@ -10,6 +10,7 @@
 #include <Limelight.h>
 #include <unistd.h>
 #if !TARGET_OS_TV
+#import <GameController/GameController.h>
 #import "KeyboardShortcut.h"
 
 static void SendShortcutEvents(NSArray<NSDictionary *> *events) {
@@ -42,6 +43,17 @@ static void SendShortcutEvents(NSArray<NSDictionary *> *events) {
 }
 #endif
 
++ (BOOL)hasConnectedExtendedGamepad {
+#if !TARGET_OS_TV
+    for (GCController *controller in [GCController controllers]) {
+        if (controller.extendedGamepad != nil) {
+            return YES;
+        }
+    }
+#endif
+    return NO;
+}
+
 + (BOOL)sendKeyEventForPress:(UIPress*)press down:(BOOL)down API_AVAILABLE(ios(13.4)) {
     if (press.key != nil) {
         return [KeyboardSupport sendKeyEvent:press.key down:down];
@@ -65,6 +77,15 @@ static void SendShortcutEvents(NSArray<NSDictionary *> *events) {
             default:
                 // Unhandled press type
                 return NO;
+        }
+
+        // On iOS/iPadOS, Bluetooth game controllers also emit UIPress arrow events
+        // through the responder chain while ControllerSupport already forwards the
+        // D-pad via LiSendMultiControllerEvent. Suppress these duplicate keyboard
+        // arrow events (which cause double input in Steam Big Picture Mode) while
+        // preserving hardware keyboard arrows (press.key != nil) and tvOS navigation.
+        if ([KeyboardSupport hasConnectedExtendedGamepad]) {
+            return YES;
         }
         
         LiSendKeyboardEvent(0x8000 | keyCode,
