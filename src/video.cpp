@@ -8,8 +8,11 @@
 #include <atomic>
 #include <bitset>
 #include <deque>
+#include <future>
 #include <list>
+#include <mutex>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 
 // lib includes
@@ -963,7 +966,7 @@ namespace video {
    */
   void end_capture_sync(capture_thread_sync_ctx_t &ctx);
   /**
-   * @brief Start the asynchronous capture thread.
+   * @brief Start capture async processing.
    *
    * @param ctx Native context object used by the operation or callback.
    * @return 0 when the capture thread is started; nonzero on setup failure.
@@ -976,8 +979,189 @@ namespace video {
    */
   void end_capture_async(capture_thread_async_ctx_t &ctx);
 
-  // Keep a reference counter to ensure the capture thread only runs when other threads have a reference to the capture thread
-  auto capture_thread_async = safe::make_shared<capture_thread_async_ctx_t>(start_capture_async, end_capture_async);  ///< Capture thread async.
+  /**
+   * @brief Ref-counted capture-pool entry owning one capture thread for a specific output key.
+   */
+  struct capture_pool_entry_t {
+    std::string key;  ///< Normalized output key for this capture pipeline.
+    std::size_t ref_count {0};  ///< Active session count protected by the pool mutex.
+    std::atomic<std::size_t> subscriber_count {0};  ///< Lock-free active subscriber count visible to encoders.
+    capture_thread_async_ctx_t ctx;  ///< Capture thread context dedicated to this output.
+  };
+
+    /**
+     * @brief Per-display capture pool mapping normalized output keys to independent capture threads.
+     */
+    struct capture_pool_t {
+      std::mutex mutex {};  ///< Guards `entries` and `stopping` maps and each entry's `ref_count`.
+      std::unordered_map<std::string, std::shared_ptr<capture_pool_entry_t>> entries {};  ///< Active capture entries keyed by normalized output name.
+      std::unordered_map<std::string, std::shared_future<void>> stopping {};  ///< In-flight teardown barriers preventing overlapping capture threads for the same key.
+
+      /** @brief Return an in-flight stop barrier for @p key if one exists (caller must hold `mutex`). */
+      std::shared_future<void> find_stop_barrier_locked(const std::string &key) const {
+        if (const auto it = stopping.find(key); it != stopping.end()) {
+          return it->second;
+        }
+        return {};
+      }
+
+      /** @brief Register a new stop barrier for @p key (caller must hold `mutex`). */
+      std::shared_ptr<std::promise<void>> begin_stop_locked(const std::string &key) {
+        auto promise = std::make_shared<std::promise<void>>();
+        stopping[key] = promise->get_future().share();
+        return promise;
+      }
+
+      /** @brief Clear and fulfill the stop barrier for @p key. */
+      void finish_stop(const std::string &key, const std::shared_ptr<std::promise<void>> &promise) {
+        {
+          std::lock_guard lock {mutex};
+          stopping.erase(key);
+        }
+        promise->set_value();
+      }
+    };
+
+  capture_pool_t &capture_pool() {
+    static auto *pool = new capture_pool_t();
+    return *pool;
+  }
+
+  /**
+   * @brief RAII lease retaining one subscriber reference on a capture-pool entry.
+   */
+  struct capture_pool_lease_t {
+    std::shared_ptr<capture_pool_entry_t> entry;  ///< Leased capture entry (non-null while held).
+
+    /** @brief Access the leased capture thread context. */
+    capture_thread_async_ctx_t *operator->() const {
+      return &entry->ctx;
+    }
+
+    /** @brief Report whether the lease holds an active capture entry. */
+    explicit operator bool() const {
+      return static_cast<bool>(entry);
+    }
+
+    /** @brief Construct an empty lease. */
+    capture_pool_lease_t() = default;
+
+    /** @brief Construct a lease owning @p entry. */
+    explicit capture_pool_lease_t(std::shared_ptr<capture_pool_entry_t> entry):
+        entry(std::move(entry)) {
+    }
+
+    capture_pool_lease_t(const capture_pool_lease_t &) = delete;
+    capture_pool_lease_t &operator=(const capture_pool_lease_t &) = delete;
+
+    /** @brief Move-construct a lease. */
+    capture_pool_lease_t(capture_pool_lease_t &&other) noexcept:
+        entry(std::move(other.entry)) {
+    }
+
+    /** @brief Move-assign a lease. */
+    capture_pool_lease_t &operator=(capture_pool_lease_t &&other) noexcept {
+      if (this != &other) {
+        release();
+        entry = std::move(other.entry);
+      }
+      return *this;
+    }
+
+    /** @brief Release the leased reference, stopping only this output's capture thread when count reaches 0. */
+    void release() {
+      if (!entry) {
+        return;
+      }
+      std::shared_ptr<capture_pool_entry_t> to_stop;
+      std::shared_ptr<std::promise<void>> stop_done;
+      std::size_t remaining_subscribers = 0;
+      std::string key;
+      {
+        auto &pool = capture_pool();
+        std::lock_guard lock {pool.mutex};
+        if (entry->ref_count > 0) {
+          --entry->ref_count;
+          entry->subscriber_count.store(entry->ref_count, std::memory_order_release);
+        }
+        remaining_subscribers = entry->ref_count;
+        if (remaining_subscribers == 0) {
+          key = entry->key;
+          if (const auto it = pool.entries.find(key); it != pool.entries.end() && it->second == entry) {
+            pool.entries.erase(it);
+          }
+          stop_done = pool.begin_stop_locked(key);
+          to_stop = entry;
+        }
+      }
+      if (to_stop) {
+        auto fulfill_barrier = util::fail_guard([&key, &stop_done]() {
+          capture_pool().finish_stop(key, stop_done);
+        });
+        entry.reset();
+        end_capture_async(to_stop->ctx);
+        return;
+      }
+      // Propagate the decremented subscriber count to the live display so the remaining
+      // single viewer is not stuck with `capture_subscribers > 1`.
+      if (remaining_subscribers > 0) {
+        std::shared_ptr<platf::display_t> disp;
+        {
+          auto display_lock = entry->ctx.display_wp.lock();
+          disp = entry->ctx.display_wp->lock();
+        }
+        if (disp) {
+          disp->capture_subscribers.store(entry->subscriber_count.load(std::memory_order_acquire), std::memory_order_release);
+        }
+      }
+      entry.reset();
+    }
+
+    /** @brief Release the lease on destruction. */
+    ~capture_pool_lease_t() {
+      release();
+    }
+  };
+
+  /**
+   * @brief Acquire or share a capture-pool entry for @p output_name.
+   *
+   * Waits for any in-flight teardown of the same output key to complete before spawning a
+   * replacement capture thread so two `captureThread` instances never overlap on one display.
+   *
+   * @param output_name Resolved platform output name (empty normalized to default primary key).
+   * @return Active lease, or an empty lease if starting the capture thread fails.
+   */
+  capture_pool_lease_t acquire_capture_pool(std::string_view output_name) {
+    const std::string key = normalize_capture_pool_key(output_name);
+    auto &pool = capture_pool();
+    while (true) {
+      std::shared_future<void> pending_stop;
+      {
+        std::lock_guard lock {pool.mutex};
+        if (auto pending = pool.find_stop_barrier_locked(key); pending.valid()) {
+          pending_stop = std::move(pending);
+        } else {
+          auto &slot = pool.entries[key];
+          if (!slot) {
+            auto created = std::make_shared<capture_pool_entry_t>();
+            created->key = key;
+            if (start_capture_async(created->ctx) != 0) {
+              pool.entries.erase(key);
+              return {};
+            }
+            slot = std::move(created);
+          }
+          ++slot->ref_count;
+          slot->subscriber_count.store(slot->ref_count, std::memory_order_release);
+          return capture_pool_lease_t {slot};
+        }
+      }
+      pending_stop.wait();
+    }
+  }
+
+  // Keep a reference counter to ensure the synchronous capture thread only runs when referenced.
   auto capture_thread_sync = safe::make_shared<capture_thread_sync_ctx_t>(start_capture_sync, end_capture_sync);  ///< Capture thread sync.
 
 #ifdef _WIN32
@@ -1711,7 +1895,7 @@ namespace video {
     &software
   };
 
-  static encoder_t *chosen_encoder;
+  static std::atomic<encoder_t *> chosen_encoder {nullptr};
 
   namespace {
     bool encoder_supports_manual_video_settings(const encoder_t &encoder) {
@@ -1867,8 +2051,13 @@ namespace video {
     }
   }  // namespace
 
+  bool has_chosen_encoder() {
+    return chosen_encoder.load(std::memory_order_acquire) != nullptr;
+  }
+
   bool supports_manual_video_settings() {
-    return chosen_encoder && encoder_supports_manual_video_settings(*chosen_encoder);
+    const auto *encoder = chosen_encoder.load(std::memory_order_acquire);
+    return encoder && encoder_supports_manual_video_settings(*encoder);
   }
 
   int active_hevc_mode;  ///< HEVC mode selected by the most recent encoder probe.
@@ -1879,7 +2068,7 @@ namespace video {
   std::array<bool, 3> last_encoder_probe_supported_dynamic_range_yuv444_for_codec = {};  ///< 10-bit YUV444 support discovered for each probed codec.
 
   namespace {
-    sync_util::sync_t<std::weak_ptr<const std::string>> capture_output_name;  ///< Latest initialized output, retained by its capture thread only.
+    sync_util::sync_t<std::vector<std::weak_ptr<const std::string>>> capture_output_names;  ///< Initialized outputs retained by active capture threads.
 
     /**
      * @brief Publish an output associated with the lifetime of an initialized capture.
@@ -1888,15 +2077,60 @@ namespace video {
      */
     std::shared_ptr<const std::string> publish_capture_output(std::string name) {
       auto output = std::make_shared<const std::string>(std::move(name));
-      capture_output_name = output;
+      auto lock = capture_output_names.lock();
+      std::erase_if(*capture_output_names, [](const auto &weak) {
+        return weak.expired();
+      });
+      capture_output_names->push_back(output);
       return output;
     }
+
+#ifdef SUNSHINE_TESTS
+    /**
+     * @brief Lightweight ref-counted capture-pool registry used by unit tests to verify key isolation.
+     */
+    struct test_capture_pool_t {
+      std::mutex mutex {};
+      std::unordered_map<std::string, std::size_t> refcounts {};
+    };
+
+    test_capture_pool_t &test_capture_pool() {
+      static auto *pool = new test_capture_pool_t();
+      return *pool;
+    }
+#endif
   }  // namespace
 
+  std::string normalize_capture_pool_key(std::string_view output_name) {
+    if (output_name.empty()) {
+      return "__primary__";
+    }
+    return std::string {output_name};
+  }
+
   std::string active_capture_output() {
-    auto lock = capture_output_name.lock();
-    const auto output = capture_output_name->lock();
-    return output ? *output : std::string {};
+    auto lock = capture_output_names.lock();
+    for (auto it = capture_output_names->rbegin(); it != capture_output_names->rend(); ++it) {
+      if (const auto output = it->lock()) {
+        return *output;
+      }
+    }
+    return {};
+  }
+
+  std::vector<std::string> active_capture_outputs() {
+    std::vector<std::string> results;
+    auto lock = capture_output_names.lock();
+    std::erase_if(*capture_output_names, [](const auto &weak) {
+      return weak.expired();
+    });
+    results.reserve(capture_output_names->size());
+    for (const auto &weak : *capture_output_names) {
+      if (const auto output = weak.lock()) {
+        results.push_back(*output);
+      }
+    }
+    return results;
   }
 
   bool select_required_display(
@@ -1981,6 +2215,97 @@ namespace video {
 
     std::shared_ptr<const std::string> publish_capture_output(std::string name) {
       return video::publish_capture_output(std::move(name));
+    }
+
+    std::shared_ptr<void> acquire_capture_pool_slot(std::string_view output_name) {
+      const std::string key = normalize_capture_pool_key(output_name);
+      {
+        std::lock_guard lock {test_capture_pool().mutex};
+        ++test_capture_pool().refcounts[key];
+      }
+      return std::shared_ptr<void>(nullptr, [key](void *) {
+        std::lock_guard lock {test_capture_pool().mutex};
+        if (const auto it = test_capture_pool().refcounts.find(key); it != test_capture_pool().refcounts.end()) {
+          if (it->second <= 1) {
+            test_capture_pool().refcounts.erase(it);
+          } else {
+            --it->second;
+          }
+        }
+      });
+    }
+
+    std::size_t capture_pool_active_count() {
+      std::lock_guard lock {test_capture_pool().mutex};
+      return test_capture_pool().refcounts.size();
+    }
+
+    std::size_t capture_pool_refcount(std::string_view output_name) {
+      const std::string key = normalize_capture_pool_key(output_name);
+      std::lock_guard lock {test_capture_pool().mutex};
+      if (const auto it = test_capture_pool().refcounts.find(key); it != test_capture_pool().refcounts.end()) {
+        return it->second;
+      }
+      return 0;
+    }
+
+    bool verify_capture_pool_stop_barrier(std::string_view output_name, std::chrono::milliseconds stop_delay) {
+      const std::string key = normalize_capture_pool_key(output_name);
+      auto &pool = capture_pool();
+      std::shared_ptr<std::promise<void>> stop_promise;
+      {
+        std::lock_guard lock {pool.mutex};
+        stop_promise = pool.begin_stop_locked(key);
+      }
+
+      std::atomic_bool stop_finished {false};
+      std::atomic_bool acquired_after_stop {false};
+      std::jthread stopper {[&]() {
+        std::this_thread::sleep_for(stop_delay);
+        stop_finished.store(true, std::memory_order_release);
+        pool.finish_stop(key, stop_promise);
+      }};
+      std::jthread waiter {[&]() {
+        while (true) {
+          std::shared_future<void> pending_stop;
+          {
+            std::lock_guard lock {pool.mutex};
+            pending_stop = pool.find_stop_barrier_locked(key);
+          }
+          if (!pending_stop.valid()) {
+            acquired_after_stop.store(stop_finished.load(std::memory_order_acquire), std::memory_order_release);
+            return;
+          }
+          pending_stop.wait();
+        }
+      }};
+      stopper.join();
+      waiter.join();
+      return acquired_after_stop.load(std::memory_order_acquire);
+    }
+
+    std::shared_ptr<void> hold_active_capture_pool_entry(std::string_view output_name) {
+      const std::string key = normalize_capture_pool_key(output_name);
+      auto entry = std::make_shared<capture_pool_entry_t>();
+      entry->key = key;
+      entry->ref_count = 1;
+      entry->subscriber_count.store(1, std::memory_order_release);
+      {
+        auto &pool = capture_pool();
+        std::lock_guard lock {pool.mutex};
+        pool.entries[key] = entry;
+      }
+      return std::shared_ptr<void>(nullptr, [key, entry](void *) {
+        auto &pool = capture_pool();
+        std::lock_guard lock {pool.mutex};
+        if (const auto it = pool.entries.find(key); it != pool.entries.end() && it->second == entry) {
+          pool.entries.erase(it);
+        }
+      });
+    }
+
+    encoder_t *set_chosen_encoder_for_test(encoder_t *encoder) {
+      return chosen_encoder.exchange(encoder, std::memory_order_acq_rel);
     }
 
     bool select_required_display(
@@ -3112,8 +3437,8 @@ namespace video {
             mail->event<input::touch_port_t>(mail::touch_port)->raise(make_port(disp.get(), applied_config));
           },
           requested_idr_frame,
-          [](const int width, const int height, const int fps) {
-            return display_device::sync_active_virtual_display_mode(width, height, fps);
+          [&](const int width, const int height, const int fps) {
+            return display_device::sync_active_virtual_display_mode(width, height, fps, config.required_display_id);
           },
           [&](const config_t &applied_config) {
             disp->refresh_geometry();
@@ -3415,7 +3740,12 @@ namespace video {
     std::vector<std::string> &display_names,
     int &display_p
   ) {
-    const auto &encoder = *chosen_encoder;
+    const auto *encoder_p = chosen_encoder.load(std::memory_order_acquire);
+    if (!encoder_p) {
+      BOOST_LOG(error) << "Cannot start synchronous capture without a selected encoder"sv;
+      return encode_e::capture_error;
+    }
+    const auto &encoder = *encoder_p;
 
     std::shared_ptr<platf::display_t> disp;
 
@@ -3626,7 +3956,10 @@ namespace video {
       shutdown_event->raise(true);
     });
 
-    auto ref = capture_thread_async.ref();
+    const std::string target_output = !config.required_display_id.empty() ?
+                                        display_device::map_output_name(config.required_display_id) :
+                                        display_device::map_output_name(config::video.output_name);
+    auto ref = acquire_capture_pool(target_output);
     if (!ref) {
       return;
     }
@@ -3670,8 +4003,14 @@ namespace video {
 
         display = ref->display_wp->lock();
       }
+      if (!display) {
+        last_image.reset();
+        last_display = nullptr;
+        continue;
+      }
+      display->capture_subscribers.store(ref.entry->subscriber_count.load(std::memory_order_acquire), std::memory_order_release);
 
-      auto &encoder = *chosen_encoder;
+      auto &encoder = *ref->encoder_p;
 
       if (config.manual_settings) {
         const auto current = config.manual_settings->snapshot().current;
@@ -3742,12 +4081,17 @@ namespace video {
     config_t config,
     stream::session_t *channel_data
   ) {
-    config = resolve_dynamic_range(*chosen_encoder, config);
+    auto *encoder_p = chosen_encoder.load(std::memory_order_acquire);
+    if (!encoder_p) {
+      BOOST_LOG(error) << "Cannot start video capture without a selected encoder"sv;
+      return;
+    }
+    config = resolve_dynamic_range(*encoder_p, config);
 
     auto idr_events = mail->event<bool>(mail::idr);
 
     idr_events->raise(true);
-    if (chosen_encoder->flags & PARALLEL_ENCODING) {
+    if (encoder_p->flags & PARALLEL_ENCODING) {
       capture_async(std::move(mail), config, channel_data);
     } else {
       safe::signal_t join_event;
@@ -3805,7 +4149,8 @@ namespace video {
 
     session->request_idr_frame();
 
-    auto packets = mail::man->queue<packet_t>(mail::video_packets);
+    auto probe_mail = std::make_shared<safe::mail_raw_t>();
+    auto packets = probe_mail->queue<packet_t>(mail::video_packets);
     int dropped_probe_frames = 0;
     constexpr int max_probe_drops = 5;
     while (!packets->peek()) {
@@ -4076,7 +4421,20 @@ namespace video {
                                                                      encoder.av1[encoder_t::DYNAMIC_RANGE_YUV444];
   }
 
+  namespace {
+    /**
+     * @brief Report whether any per-output capture thread is currently registered in the capture pool.
+     */
+    bool has_active_capture_pool_entries() {
+      auto &pool = capture_pool();
+      std::lock_guard lock {pool.mutex};
+      return !pool.entries.empty();
+    }
+  }  // namespace
+
   int probe_encoders(const std::string &capture_output) {
+    static std::mutex probe_mutex;
+    std::lock_guard probe_lock {probe_mutex};
     static std::string last_probe_output;  ///< Capture name associated with the last successful probe.
     if (!allow_encoder_probing(display_device::enumerate_devices())) {
       // Error already logged
@@ -4085,14 +4443,20 @@ namespace video {
 
     auto encoder_list = encoders;
 
-    // If we already have a good encoder, check to see if another probe is required
-    if (capture_output.empty() && last_probe_output.empty() && chosen_encoder && !(chosen_encoder->flags & ALWAYS_REPROBE) && !platf::needs_encoder_reenumeration()) {
+    // Never tear down or mutate encoder state while an active capture thread is streaming.
+    auto *previous_encoder = chosen_encoder.load(std::memory_order_acquire);
+    if (previous_encoder && has_active_capture_pool_entries()) {
+      BOOST_LOG(debug) << "Skipping encoder re-probe while capture sessions are active"sv;
       return 0;
     }
 
-    // Restart encoder selection
-    auto previous_encoder = chosen_encoder;
-    chosen_encoder = nullptr;
+    // If we already have a good encoder, check to see if another probe is required
+    if (capture_output.empty() && last_probe_output.empty() && previous_encoder && !(previous_encoder->flags & ALWAYS_REPROBE) && !platf::needs_encoder_reenumeration()) {
+      return 0;
+    }
+
+    // Restart encoder selection without clearing the published chosen_encoder until probing completes.
+    encoder_t *selected_encoder = nullptr;
     active_hevc_mode = config::video.hevc_mode;
     active_av1_mode = config::video.av1_mode;
     reset_encoder_probe_results();
@@ -4147,14 +4511,14 @@ namespace video {
           adjust_encoder_constraints_hevc(encoder);
           adjust_encoder_constraints_av1(encoder);
 
-          chosen_encoder = encoder;
+          selected_encoder = encoder;
           break;
         }
 
         pos++;
       });
 
-      if (chosen_encoder == nullptr) {
+      if (selected_encoder == nullptr) {
         BOOST_LOG(error) << "Couldn't find any working encoder matching ["sv << config::video.encoder << ']';
       }
     }
@@ -4162,7 +4526,7 @@ namespace video {
     BOOST_LOG(info) << "// Testing for available encoders, this may generate errors. You can safely ignore those errors. //"sv;
 
     // If we haven't found an encoder yet, but we want one with specific codec support, search for that now.
-    if (chosen_encoder == nullptr && (active_hevc_mode >= 2 || active_av1_mode >= 2)) {
+    if (selected_encoder == nullptr && (active_hevc_mode >= 2 || active_av1_mode >= 2)) {
       KITTY_WHILE_LOOP(auto pos = std::begin(encoder_list), pos != std::end(encoder_list), {
         auto encoder = *pos;
 
@@ -4196,18 +4560,18 @@ namespace video {
           continue;
         }
 
-        chosen_encoder = encoder;
+        selected_encoder = encoder;
         break;
       });
 
-      if (chosen_encoder == nullptr) {
+      if (selected_encoder == nullptr) {
         BOOST_LOG(error) << "Couldn't find any working encoder that meets HEVC/AV1 requirements"sv;
       }
     }
 
     // If no encoder was specified or the specified encoder was unusable, keep trying
     // the remaining encoders until we find one that passes validation.
-    if (chosen_encoder == nullptr) {
+    if (selected_encoder == nullptr) {
       KITTY_WHILE_LOOP(auto pos = std::begin(encoder_list), pos != std::end(encoder_list), {
         auto encoder = *pos;
 
@@ -4223,12 +4587,13 @@ namespace video {
         adjust_encoder_constraints_hevc(encoder);
         adjust_encoder_constraints_av1(encoder);
 
-        chosen_encoder = encoder;
+        selected_encoder = encoder;
         break;
       });
     }
 
-    if (chosen_encoder == nullptr) {
+    if (selected_encoder == nullptr) {
+      chosen_encoder.store(nullptr, std::memory_order_release);
       const auto output_name {display_device::map_output_name(config::video.output_name)};
       BOOST_LOG(fatal) << "Unable to find display or encoder during startup."sv;
       if (!config::video.adapter_name.empty() || !output_name.empty()) {
@@ -4239,11 +4604,13 @@ namespace video {
       return -1;
     }
 
+    chosen_encoder.store(selected_encoder, std::memory_order_release);
+
     BOOST_LOG(info);
     BOOST_LOG(info) << "// Ignore any errors mentioned above, they are not relevant. //"sv;
     BOOST_LOG(info);
 
-    auto &encoder = *chosen_encoder;
+    auto &encoder = *selected_encoder;
 
     last_probe_output = capture_output;
 
@@ -4437,7 +4804,12 @@ namespace video {
    * @brief Start capture async.
    */
   int start_capture_async(capture_thread_async_ctx_t &capture_thread_ctx) {
-    capture_thread_ctx.encoder_p = chosen_encoder;
+    auto *encoder = chosen_encoder.load(std::memory_order_acquire);
+    if (!encoder) {
+      BOOST_LOG(error) << "Cannot start async capture without a selected encoder"sv;
+      return -1;
+    }
+    capture_thread_ctx.encoder_p = encoder;
     capture_thread_ctx.reinit_event.reset();
 
     capture_thread_ctx.capture_ctx_queue = std::make_shared<safe::queue_t<capture_ctx_t>>(30);

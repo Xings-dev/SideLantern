@@ -27,6 +27,7 @@ extern "C" {
 
 // local includes
 #include <src/config.h>
+#include <src/globals.h>
 #include <src/manual_video_settings.h>
 #include <src/nvenc/nvenc_config.h>
 #include <src/rtsp.h>
@@ -1784,4 +1785,85 @@ TEST(VideoToolboxEncodeLoopTest, CoalescedDeferredRecoveryIdrFiresPromptlyOnStat
   const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(deferred_recovery_time - first_recovery_time);
   EXPECT_GE(elapsed.count(), 195);
   EXPECT_LT(elapsed.count(), 700);  // Well below the 1000 ms static-desktop idle wait.
+}
+
+TEST(VideoCapturePoolTest, NormalizesKeysAndIsolatesPerOutputRefcounts) {
+  EXPECT_EQ(video::normalize_capture_pool_key(""), "__primary__");
+  EXPECT_EQ(video::normalize_capture_pool_key("display-1"), "display-1");
+  EXPECT_EQ(video::normalize_capture_pool_key("display-2"), "display-2");
+
+  EXPECT_EQ(video::test_support::capture_pool_active_count(), 0u);
+
+  auto p1 = video::test_support::acquire_capture_pool_slot("");
+  auto p2 = video::test_support::acquire_capture_pool_slot("__primary__");
+  auto v1 = video::test_support::acquire_capture_pool_slot("virtual-1");
+  auto v2 = video::test_support::acquire_capture_pool_slot("virtual-2");
+
+  EXPECT_EQ(video::test_support::capture_pool_active_count(), 3u);
+  EXPECT_EQ(video::test_support::capture_pool_refcount(""), 2u);
+  EXPECT_EQ(video::test_support::capture_pool_refcount("virtual-1"), 1u);
+  EXPECT_EQ(video::test_support::capture_pool_refcount("virtual-2"), 1u);
+
+  v1.reset();
+  EXPECT_EQ(video::test_support::capture_pool_active_count(), 2u);
+  EXPECT_EQ(video::test_support::capture_pool_refcount("virtual-1"), 0u);
+  EXPECT_EQ(video::test_support::capture_pool_refcount("virtual-2"), 1u);
+  EXPECT_EQ(video::test_support::capture_pool_refcount(""), 2u);
+
+  p1.reset();
+  EXPECT_EQ(video::test_support::capture_pool_refcount(""), 1u);
+  p2.reset();
+  EXPECT_EQ(video::test_support::capture_pool_refcount(""), 0u);
+  EXPECT_EQ(video::test_support::capture_pool_active_count(), 1u);
+
+  v2.reset();
+  EXPECT_EQ(video::test_support::capture_pool_active_count(), 0u);
+}
+
+TEST(VideoCapturePoolTest, ConcurrentAcquireWaitsForInFlightStopBarrier) {
+  EXPECT_TRUE(video::test_support::verify_capture_pool_stop_barrier("barrier-display", std::chrono::milliseconds {40}));
+}
+
+TEST(VideoEncoderProbingTest, SkipsReprobeWhileCapturePoolEntryIsActiveAndPreservesChosenEncoder) {
+  auto *previous = video::test_support::set_chosen_encoder_for_test(&video::software);
+  auto restore_encoder = util::fail_guard([previous]() {
+    video::test_support::set_chosen_encoder_for_test(previous);
+  });
+  const auto previous_config_encoder = config::video.encoder;
+  auto restore_config = util::fail_guard([previous_config_encoder]() {
+    config::video.encoder = previous_config_encoder;
+  });
+
+  EXPECT_TRUE(video::has_chosen_encoder());
+  config::video.encoder = "nonexistent-encoder";
+  auto active_slot = video::test_support::hold_active_capture_pool_entry("\\\\.\\DISPLAY119");
+  EXPECT_EQ(video::probe_encoders("\\\\.\\DISPLAY120"), 0);
+  EXPECT_TRUE(video::has_chosen_encoder());
+
+  active_slot.reset();
+  video::test_support::set_chosen_encoder_for_test(nullptr);
+  EXPECT_FALSE(video::has_chosen_encoder());
+}
+
+TEST(VideoEncoderProbingTest, ValidateEncoderDoesNotLeakPacketsToGlobalVideoQueue) {
+  auto global_packets = mail::man->queue<video::packet_t>(mail::video_packets);
+  while (global_packets->peek()) {
+    (void) global_packets->pop();
+  }
+
+  // Save/restore software encoder capabilities mutated by validate_encoder.
+  const auto saved_h264 = video::software.h264.capabilities;
+  const auto saved_hevc = video::software.hevc.capabilities;
+  const auto saved_av1 = video::software.av1.capabilities;
+  auto restore_caps = util::fail_guard([&]() {
+    video::software.h264.capabilities = saved_h264;
+    video::software.hevc.capabilities = saved_hevc;
+    video::software.av1.capabilities = saved_av1;
+  });
+
+  if (!video::validate_encoder(video::software, false)) {
+    EXPECT_FALSE(global_packets->peek());
+    GTEST_SKIP() << "Display capture unavailable for live software encoder validation";
+  }
+  EXPECT_FALSE(global_packets->peek());
 }

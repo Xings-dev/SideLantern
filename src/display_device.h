@@ -191,6 +191,8 @@ namespace display_device {
 
   /** @brief Synthetic stable display ID advertised when the dynamic SideLanternVDD driver is installed. */
   inline constexpr std::string_view SIDELANTERN_VDD_DEVICE_ID {"sidelantern-vdd-dynamic"};
+  /** @brief Prefix for per-client keyed dynamic SideLanternVDD device IDs. */
+  inline constexpr std::string_view SIDELANTERN_VDD_DEVICE_ID_PREFIX {"sidelantern-vdd-dynamic:"};
   /** @brief Driver identifier reported in `/api/virtual-display` for SideLanternVDD. */
   inline constexpr std::string_view SIDELANTERN_VDD_DRIVER_NAME {"sidelanternvdd"};
   /** @brief Driver identifier reported in `/api/virtual-display` for legacy MttVDD. */
@@ -376,6 +378,11 @@ namespace display_device {
    */
   [[nodiscard]] StringSet enumerate_mttvdd_targets();
 
+  /** @brief Return the real OS display device IDs of active dynamic multi-virtual-display instances.
+   * @return Active sibling virtual display IDs (empty on platforms without dynamic multi-VDD).
+   */
+  [[nodiscard]] StringSet active_virtual_display_device_ids();
+
   /** @brief Enumerate display devices normalized for SideLantern stream mode selection.
    * @return Display list including inactive/active SideLantern virtual outputs when supported.
    */
@@ -387,6 +394,7 @@ namespace display_device {
    * @param configured_output Host-selected display ID.
    * @param virtual_targets Verified MttVDD outputs eligible for automatic selection.
    * @param has_secondary_recovery True when a SideLantern secondary display recovery snapshot is pending.
+   * @param coexisting_virtual_targets Active sibling virtual display IDs excluded from `other_displays_active` checks.
    * @return Valid display identity or the reason it could not be selected.
    */
   [[nodiscard]] stream_display_t select_stream_display(
@@ -394,7 +402,8 @@ namespace display_device {
     const EnumeratedDeviceList &devices,
     std::string_view configured_output,
     const StringSet &virtual_targets = {},
-    bool has_secondary_recovery = false
+    bool has_secondary_recovery = false,
+    const StringSet &coexisting_virtual_targets = {}
   );
 
   /** @brief Client-requested stream geometry and HDR preference used when configuring temporary virtual displays. */
@@ -419,24 +428,96 @@ namespace display_device {
     std::optional<stream_request_mode_t> requested_mode = std::nullopt
   );
 
-  /** @brief Report whether an explicit display request still holds the capture claim.
-   * @return True while its launch ticket or stream is alive.
+  /**
+   * @brief Build the stable dynamic SideLanternVDD device ID for a client key.
+   *
+   * Returns `SIDELANTERN_VDD_DEVICE_ID` for an empty key to preserve single-display compatibility,
+   * or `sidelantern-vdd-dynamic:<client_key>` for keyed multi-instance sessions.
+   *
+   * @param client_key Persistent client identifier (empty for default/legacy ID).
+   * @return Stable SideLanternVDD device ID.
+   */
+  [[nodiscard]] std::string dynamic_vdd_device_id(std::string_view client_key);
+
+  /**
+   * @brief Parse a dynamic SideLanternVDD device ID into its client key.
+   *
+   * @param device_id Candidate device ID string.
+   * @return Empty string for `SIDELANTERN_VDD_DEVICE_ID`, the non-empty suffix for keyed IDs, or `std::nullopt` otherwise.
+   */
+  [[nodiscard]] std::optional<std::string> parse_dynamic_vdd_key(std::string_view device_id);
+
+  /**
+   * @brief Report whether @p device_id refers to any dynamic SideLanternVDD target (default or keyed).
+   * @param device_id Candidate device ID string.
+   * @return True when @p device_id matches `SIDELANTERN_VDD_DEVICE_ID` or `SIDELANTERN_VDD_DEVICE_ID_PREFIX`.
+   */
+  [[nodiscard]] bool is_dynamic_vdd_device_id(std::string_view device_id);
+
+  /**
+   * @brief Report whether this host supports multiple concurrent per-client virtual displays.
+   *
+   * Returns true when Windows `SideLanternVDD` is installed/ready or macOS `CGVirtualDisplay` is
+   * available at runtime; returns false otherwise (including legacy single-display MttVDD hosts).
+   *
+   * @return True when multi-virtual-display mode is supported.
+   */
+  [[nodiscard]] bool supports_multi_virtual_display();
+
+  /**
+   * @brief Report whether a keyed multi-virtual-display claim is supported for @p client_id on this host.
+   *
+   * Returns the platform-specific per-client virtual display ID (`sidelantern-vdd-dynamic:<key>`
+   * on Windows SideLanternVDD, `macos-virtual-sidelantern:<key>` on macOS CGVirtualDisplay), or an
+   * empty string when multi-virtual-display is unavailable.
+   *
+   * @param client_id Persistent client identifier (`client_uuid` or Moonlight `uniqueid`).
+   * @return Keyed virtual display ID, or empty string when unsupported.
+   */
+  [[nodiscard]] std::string multi_virtual_display_id_for_client(std::string_view client_id);
+
+  /** @brief Report whether an explicit display request still holds any capture claim.
+   * @return True while at least one launch ticket or stream claim is alive.
    */
   [[nodiscard]] bool stream_display_claimed();
 
-  /** @brief Synchronize the active stream's virtual display mode to a mid-stream encoding change.
+  /** @brief Report whether a `secondary` (dim-primary) display claim is currently active.
+   * @return True while at least one `secondary` claim is active.
+   */
+  [[nodiscard]] bool is_secondary_display_claimed();
+
+  /** @brief Report whether a `primary` display claim is currently active.
+   * @return True while at least one `primary` claim is active.
+   */
+  [[nodiscard]] bool is_primary_display_claimed();
+
+  /** @brief Report whether a `secondary` (dim-primary) display claim is currently active.
+   * @return True while a `secondary` claim holds ownership.
+   */
+  [[nodiscard]] bool is_exclusive_secondary_claimed();
+
+  /** @brief Report whether the specified display device ID currently has at least one active claim.
+   * @param device_id Display device ID to inspect.
+   * @return True when at least one active claim matches @p device_id.
+   */
+  [[nodiscard]] bool is_display_claimed(std::string_view device_id);
+
+  /** @brief Synchronize a specific active stream's virtual display mode to a mid-stream encoding change.
    *
    * No-op returning `false` when `config::video.virtual_display_sync_resolution` is disabled,
-   * no virtual display claim is active (physical displays are never modified), or the OS mode
-   * update fails. Preserves the original pre-stream restore mode saved at launch and updates
-   * the initial virtual resolution baseline so `virtual_display_resolutions.json` is not dirtied.
+   * the matching claim is missing or not virtual (physical displays are never modified), or the
+   * OS mode update fails. When @p display_id is empty, falls back to the single live claim only if
+   * exactly one claim is currently registered. Preserves the original pre-stream restore mode saved
+   * at launch and updates the initial virtual resolution baseline so `virtual_display_resolutions.json`
+   * is not dirtied.
    *
    * @param width Target encoding width in pixels.
    * @param height Target encoding height in pixels.
    * @param fps Target encoding frame rate in Hz.
-   * @return True when the active virtual display already matched or was updated to the target mode.
+   * @param display_id Optional target display claim ID (`required_display_id`); empty allows single-claim fallback.
+   * @return True when the target virtual display already matched or was updated to the target mode.
    */
-  [[nodiscard]] bool sync_active_virtual_display_mode(int width, int height, int fps);
+  [[nodiscard]] bool sync_active_virtual_display_mode(int width, int height, int fps, std::string_view display_id = {});
 
   /** @brief Discrete resolution and refresh-rate mode for a virtual display. */
   struct virtual_display_mode_t {
@@ -757,6 +838,38 @@ namespace display_device {
    * @return True when the revert scheduler will run again.
    */
   [[nodiscard]] bool test_revert_retry_is_scheduled();
+
+  /**
+   * @brief Invoke the production secondary-with-siblings topology application helper.
+   * @param target_device_id Real device ID of the secondary virtual display.
+   * @param sibling_vdd_ids Active sibling extend virtual display IDs that must remain enabled.
+   * @param try_restore Optional supplied-topology applier.
+   * @param apply_single_display Fallback single-display applier (must never run when siblings exist).
+   * @return True when topology application succeeded.
+   */
+  [[nodiscard]] bool test_apply_secondary_topology_preserving_siblings(
+    const std::string &target_device_id,
+    const StringSet &sibling_vdd_ids,
+    const std::function<bool(const std::vector<std::vector<std::string>> &)> &try_restore,
+    const std::function<bool()> &apply_single_display
+  );
+
+  /**
+   * @brief Invoke the production `is_stream_topology_prepared` invariant check.
+   * @param mode Stream mode (`extend` or `secondary`).
+   * @param before Topology snapshot before preparation.
+   * @param devices Topology snapshot after preparation.
+   * @param target_device_id Target display device ID.
+   * @param allowed_coexisting_ids Active sibling extend virtual display IDs allowed to coexist.
+   * @return True when the topology satisfies all invariants.
+   */
+  [[nodiscard]] bool test_is_stream_topology_prepared(
+    stream_mode_e mode,
+    const EnumeratedDeviceList &before,
+    const EnumeratedDeviceList &devices,
+    const std::string &target_device_id,
+    const StringSet &allowed_coexisting_ids = {}
+  );
 
   /**
    * @brief Stop the revert scheduler and drop the test settings manager.

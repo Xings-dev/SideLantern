@@ -41,10 +41,26 @@ namespace video {
   class manual_video_settings_t;
 
   /**
-   * @brief Return the platform output name of the initialized shared capture.
+   * @brief Return the platform output name of an initialized shared capture.
    * @return Output name, or an empty string before capture, during reinit, or when capture stops.
    */
   std::string active_capture_output();
+
+  /**
+   * @brief Return the platform output names of all currently active capture pools.
+   * @return Active output names across all running capture threads.
+   */
+  std::vector<std::string> active_capture_outputs();
+
+  /**
+   * @brief Normalize a platform capture output name into a stable capture-pool key.
+   *
+   * Empty output names map to the default primary key (`"__primary__"`).
+   *
+   * @param output_name Resolved platform output name (or empty for the default primary display).
+   * @return Normalized capture-pool lookup key.
+   */
+  std::string normalize_capture_pool_key(std::string_view output_name);
 
 #ifdef SUNSHINE_TESTS
   struct config_t;
@@ -111,6 +127,48 @@ namespace video {
      * @return Capture lifetime handle whose destruction ends the sample.
      */
     std::shared_ptr<const std::string> publish_capture_output(std::string name);
+
+    /**
+     * @brief Acquire a ref-counted test slot in the capture-pool key registry.
+     * @param output_name Platform output name (empty maps to the default primary key).
+     * @return RAII handle releasing only this output's slot on destruction.
+     */
+    std::shared_ptr<void> acquire_capture_pool_slot(std::string_view output_name);
+
+    /**
+     * @brief Return the number of distinct active capture-pool keys in the test registry.
+     * @return Active pool entry count.
+     */
+    std::size_t capture_pool_active_count();
+
+    /**
+     * @brief Return the current subscriber refcount for a capture-pool output name in the test registry.
+     * @param output_name Platform output name (empty maps to the default primary key).
+     * @return Active subscriber count for that key, or 0 if not active.
+     */
+    std::size_t capture_pool_refcount(std::string_view output_name);
+
+    /**
+     * @brief Verify concurrent acquire waits for in-flight teardown on the same capture-pool key.
+     * @param output_name Platform output name to test.
+     * @param stop_delay Simulated teardown duration before the stopping barrier clears.
+     * @return True when the waiting acquire resumed only after stop completed.
+     */
+    bool verify_capture_pool_stop_barrier(std::string_view output_name, std::chrono::milliseconds stop_delay);
+
+    /**
+     * @brief Register a synthetic active entry in the real capture pool for the lifetime of the returned guard.
+     * @param output_name Platform output name to reserve in the capture pool.
+     * @return RAII guard that removes the entry when destroyed.
+     */
+    std::shared_ptr<void> hold_active_capture_pool_entry(std::string_view output_name);
+
+    /**
+     * @brief Override the currently selected encoder pointer for unit tests.
+     * @param encoder Encoder pointer to install, or `nullptr` to clear selection.
+     * @return Previously installed encoder pointer for restoration.
+     */
+    encoder_t *set_chosen_encoder_for_test(encoder_t *encoder);
 
     /**
      * @brief Resolve a pinned display selection against the currently capturable outputs.
@@ -996,6 +1054,12 @@ namespace video {
    * @return True when encoder validation matches `expect_failure`.
    */
   bool validate_encoder(encoder_t &encoder, bool expect_failure, const std::string &capture_output = {});
+
+  /**
+   * @brief Report whether a usable encoder has already been selected by @ref probe_encoders.
+   * @return True when a chosen encoder is active.
+   */
+  bool has_chosen_encoder();
 
   /**
    * @brief Probe encoders and select the preferred encoder.

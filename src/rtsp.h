@@ -117,6 +117,9 @@ namespace rtsp_stream {
     std::string client_name;  ///< Friendly client name from initial pairing.
     std::string client_uuid;  ///< Persistent paired device ID authenticated by the HTTPS connection.
     std::string required_display_id;  ///< Selected display ID carried through RTSP negotiation.
+    std::string stream_mode;  ///< Requested SideLantern mode (`"primary"`, `"secondary"`, `"extend"`, or empty for legacy primary).
+    std::string output_name;  ///< Resolved platform capture output name selected for this session.
+    std::string client_address;  ///< Client IP string observed on HTTPS launch/resume for multi-pending RTSP matching.
     bool manual_video {};  ///< Client has opted in to in-session video format changes.
     bool via_overlay {};  ///< Session was launched through an embedded mesh overlay proxy.
     int overlay_max_packetsize {DEFAULT_OVERLAY_MAX_PACKETSIZE};  ///< Provider-configured RTP packet size ceiling for overlay sessions.
@@ -136,11 +139,24 @@ namespace rtsp_stream {
     std::string name;  ///< Friendly device name supplied during pairing.
   };
 
+  /**
+   * @brief Summary of active streaming and pending launch sessions for `/sidelantern/v1/stream-modes`.
+   */
+  struct active_session_summary_t {
+    std::size_t active_sessions {0};  ///< Total active RTSP sessions.
+    bool primary_active {false};  ///< True when >=1 active session streams primary (or legacy omitted mode).
+    std::string primary_viewers;  ///< Comma-separated paired client names watching primary, capped to 128 chars.
+    bool secondary_active {false};  ///< True when >=1 active session streams secondary (dim-primary).
+    std::string secondary_viewers;  ///< Comma-separated paired client names watching secondary, capped to 128 chars.
+    bool exclusive_secondary_active {false};  ///< Alias of `secondary_active` for backward compatibility.
+  };
+
   /** @brief Settings handle for a connected, opted-in SideLantern stream. */
   struct manual_video_session_t {
     uint32_t id;  ///< Launch identifier used to reject stale requests.
     std::shared_ptr<video::manual_video_settings_t> settings;  ///< State owned by this stream.
     std::shared_ptr<stream::congestion_controller_t> congestion {};  ///< Optional congestion controller owned by this stream.
+    std::string display_id {};  ///< Display claim ID (`required_display_id`) owned by this stream.
   };
 
   /** @brief Find the manual settings for the authenticated client. @param client_id Paired UUID. @return Connected session if supported. */
@@ -171,8 +187,38 @@ namespace rtsp_stream {
     std::shared_ptr<platf::deinit_t> display_claim;  ///< Holds the selected display and any temporary layout.
   };
 
-  /** @brief Retain the current capture selection, including one pending RTSP setup. */
+  /** @brief Retain the current capture selection, preferring an active primary session when present. */
   std::optional<capture_display_t> current_capture_display();
+
+  /** @brief Retain an active or pending `primary` (or legacy omitted-mode) capture selection without falling back to `extend` or `secondary`. */
+  std::optional<capture_display_t> current_primary_capture_display();
+
+  /** @brief Retain an active or pending `secondary` capture selection and its shared `display_claim`. */
+  std::optional<capture_display_t> current_secondary_capture_display();
+
+  /**
+   * @brief Compute active session counts, primary/secondary viewer names, and active secondary state.
+   * @return Point-in-time session summary across active sessions and pending launch tickets.
+   */
+  active_session_summary_t active_session_summary();
+
+  /**
+   * @brief Terminate only active sessions and pending launch tickets targeting `primary` (or legacy omitted mode).
+   *
+   * Never disconnects independent `extend` virtual display sessions.
+   *
+   * @return Number of primary sessions and pending primary tickets terminated.
+   */
+  std::size_t terminate_primary_sessions();
+
+  /**
+   * @brief Terminate only active sessions and pending launch tickets targeting `secondary`.
+   *
+   * Never disconnects sibling independent `extend` virtual display sessions.
+   *
+   * @return Number of secondary sessions and pending secondary tickets terminated.
+   */
+  std::size_t terminate_secondary_sessions();
 
   /**
    * @brief Snapshot the running streams with a connected control peer.
@@ -213,12 +259,23 @@ namespace rtsp_stream {
      * @param connected Whether the session has established its control channel.
      * @param settings Optional manual video state.
      * @param display Display selection retained by the simulated stream.
+     * @param stream_mode Optional stream mode (`"primary"`, `"secondary"`, `"extend"`, or empty for legacy primary).
      * @return Session handle to remove from the registry after the test.
      */
-    std::shared_ptr<stream::session_t> insert_session(std::string device_id, std::string name, bool connected, std::shared_ptr<video::manual_video_settings_t> settings = {}, capture_display_t display = {});
+    std::shared_ptr<stream::session_t> insert_session(std::string device_id, std::string name, bool connected, std::shared_ptr<video::manual_video_settings_t> settings = {}, capture_display_t display = {}, std::string stream_mode = {});
 
-    /** @brief Inspect the launch ticket produced by the authenticated HTTPS handler. */
+    /** @brief Inspect the most recent pending launch ticket produced by the authenticated HTTPS handler. */
     std::shared_ptr<launch_session_t> pending_launch();
+
+    /** @brief Return the number of pending RTSP launch tickets currently queued. */
+    std::size_t pending_launch_count();
+
+    /**
+     * @brief Match a pending RTSP launch ticket using the production peer-IP matching rules.
+     * @param peer_ip Remote peer IP string (supports IPv4-mapped IPv6 normalization).
+     * @return Matched launch ticket, or nullptr if unmatched.
+     */
+    std::shared_ptr<launch_session_t> match_pending_launch_for_peer(std::string_view peer_ip);
 
     /**
      * @brief Remove a threadless session after testing the session registry.

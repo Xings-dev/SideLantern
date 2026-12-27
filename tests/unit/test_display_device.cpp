@@ -1164,7 +1164,239 @@ TEST(DisplayStreamMode, MacosExtendCreatesAndReleasesVirtualDisplayClaim) {
   EXPECT_FALSE(platf::macos::virtual_display::active_display_id().has_value());
   EXPECT_TRUE(display_device::map_output_name(selected.device_id).empty());
 }
+
+TEST(DisplayStreamMode, MacosKeyedVirtualDisplaysSupportConcurrentClaimsAndIndependentRelease) {
+  using enum display_device::stream_mode_e;
+  if (!platf::macos::virtual_display::is_available()) {
+    GTEST_SKIP() << "CGVirtualDisplay is unavailable in this environment.";
+  }
+
+  platf::macos::virtual_display::disable_all();
+  auto cleanup = util::fail_guard([] {
+    platf::macos::virtual_display::disable_all();
+  });
+
+  EXPECT_EQ(platf::macos::virtual_display::instance_device_id(""), platf::macos::virtual_display::VIRTUAL_DISPLAY_ID);
+  EXPECT_EQ(platf::macos::virtual_display::parse_instance_key(platf::macos::virtual_display::VIRTUAL_DISPLAY_ID), std::optional<std::string> {""});
+  EXPECT_EQ(platf::macos::virtual_display::parse_instance_key("macos-virtual-sidelantern:client-a"), std::optional<std::string> {"client-a"});
+  EXPECT_EQ(platf::macos::virtual_display::parse_instance_key("macos-virtual-sidelantern:"), std::nullopt);
+  EXPECT_NE(
+    platf::macos::virtual_display::serial_num_for_key("client-a"),
+    platf::macos::virtual_display::serial_num_for_key("client-b")
+  );
+  EXPECT_EQ(platf::macos::virtual_display::serial_num_for_key("client-a"), platf::macos::virtual_display::serial_num_for_key("client-a"));
+
+  const display_device::stream_display_t primary_target {
+    .device_id = "physical-main",
+    .display_name = "physical-main",
+  };
+  const display_device::stream_display_t client_a_target {
+    .device_id = platf::macos::virtual_display::instance_device_id("client-a"),
+    .is_mttvdd = true,
+  };
+  const display_device::stream_display_t client_b_target {
+    .device_id = platf::macos::virtual_display::instance_device_id("client-b"),
+    .is_mttvdd = true,
+  };
+
+  auto primary_claim = display_device::prepare_stream_display(primary, primary_target);
+  ASSERT_TRUE(primary_claim);
+  EXPECT_FALSE(display_device::is_exclusive_secondary_claimed());
+
+  auto claim_a = display_device::prepare_stream_display(extend, client_a_target);
+  ASSERT_TRUE(claim_a);
+  auto claim_b = display_device::prepare_stream_display(extend, client_b_target);
+  ASSERT_TRUE(claim_b);
+
+  const auto id_a = platf::macos::virtual_display::active_display_id("client-a");
+  const auto id_b = platf::macos::virtual_display::active_display_id("client-b");
+  ASSERT_TRUE(id_a.has_value());
+  ASSERT_TRUE(id_b.has_value());
+  EXPECT_NE(*id_a, *id_b);
+  EXPECT_EQ(display_device::map_output_name(client_a_target.device_id), std::to_string(*id_a));
+  EXPECT_EQ(display_device::map_output_name(client_b_target.device_id), std::to_string(*id_b));
+
+  // Reject duplicate concurrent keyed extend claims for the exact same device ID.
+  EXPECT_FALSE(display_device::prepare_stream_display(extend, client_a_target));
+
+  // Secondary (dim primary) must be rejected while primary and extend claims are active.
+  EXPECT_FALSE(display_device::prepare_stream_display(secondary, client_a_target));
+
+  // Releasing client-a must tear down only client-a and leave client-b untouched.
+  claim_a.reset();
+  EXPECT_FALSE(platf::macos::virtual_display::active_display_id("client-a").has_value());
+  EXPECT_EQ(platf::macos::virtual_display::active_display_id("client-b"), id_b);
+  EXPECT_TRUE(display_device::stream_display_claimed());
+
+  claim_b.reset();
+  primary_claim.reset();
+  EXPECT_FALSE(display_device::stream_display_claimed());
+  EXPECT_FALSE(platf::macos::virtual_display::active_display_id("client-b").has_value());
+}
 #endif
+
+TEST(DisplayStreamMode, DynamicVddKeyHelpersAndSecondaryExclusivity) {
+  using enum display_device::stream_mode_e;
+
+  EXPECT_EQ(display_device::dynamic_vdd_device_id(""), display_device::SIDELANTERN_VDD_DEVICE_ID);
+  EXPECT_EQ(display_device::dynamic_vdd_device_id("client-1"), "sidelantern-vdd-dynamic:client-1");
+  EXPECT_EQ(display_device::parse_dynamic_vdd_key(display_device::SIDELANTERN_VDD_DEVICE_ID), std::optional<std::string> {""});
+  EXPECT_EQ(display_device::parse_dynamic_vdd_key("sidelantern-vdd-dynamic:client-1"), std::optional<std::string> {"client-1"});
+  EXPECT_EQ(display_device::parse_dynamic_vdd_key("sidelantern-vdd-dynamic:"), std::nullopt);
+  EXPECT_FALSE(display_device::parse_dynamic_vdd_key("other-display").has_value());
+  EXPECT_TRUE(display_device::is_dynamic_vdd_device_id(display_device::SIDELANTERN_VDD_DEVICE_ID));
+  EXPECT_TRUE(display_device::is_dynamic_vdd_device_id("sidelantern-vdd-dynamic:client-2"));
+  EXPECT_FALSE(display_device::is_dynamic_vdd_device_id("other-display"));
+
+  const display_device::stream_display_t primary_target {.device_id = "primary-display", .display_name = "primary-display"};
+  auto p1 = display_device::prepare_stream_display(primary, primary_target);
+  auto p2 = display_device::prepare_stream_display(primary, primary_target);
+  ASSERT_TRUE(p1);
+  ASSERT_TRUE(p2);
+  EXPECT_TRUE(display_device::is_primary_display_claimed());
+  EXPECT_FALSE(display_device::is_secondary_display_claimed());
+  EXPECT_TRUE(display_device::is_display_claimed("primary-display"));
+  // True physical conflict: primary blocks secondary.
+  EXPECT_FALSE(display_device::prepare_stream_display(secondary, {.device_id = "sec-display", .display_name = "sec-display"}));
+
+  // Verify safety check allows removing a non-last extend monitor when another display stays active,
+  // and still requires an active physical display when recovery is pending and flag is false.
+  display_device::EnumeratedDeviceList sec_and_ext(2);
+  sec_and_ext[0].m_device_id = "sec-vdd";
+  sec_and_ext[0].m_info = display_device::EnumeratedDevice::Info {.m_primary = true};
+  sec_and_ext[1].m_device_id = "ext-vdd";
+  sec_and_ext[1].m_info = display_device::EnumeratedDevice::Info {.m_primary = false};
+  EXPECT_FALSE(display_device::can_safely_remove_virtual_display(sec_and_ext, "ext-vdd", true));
+  EXPECT_TRUE(display_device::can_safely_remove_virtual_display(sec_and_ext, "ext-vdd", false));
+
+  p1.reset();
+  EXPECT_TRUE(display_device::is_display_claimed("primary-display"));
+  EXPECT_TRUE(display_device::is_primary_display_claimed());
+  p2.reset();
+  EXPECT_FALSE(display_device::stream_display_claimed());
+  EXPECT_FALSE(display_device::is_primary_display_claimed());
+  EXPECT_FALSE(display_device::is_display_claimed("primary-display"));
+
+  // Extend + secondary coexist across distinct device IDs, and secondary blocks primary.
+  {
+    [[maybe_unused]] const display_device_revert_guard_t guard;
+    const auto persistence = display_device::test_make_watched_persistence();
+    auto manager = std::make_unique<redock_settings_manager_t>(persistence);
+    const display_device::EnumeratedDeviceList three_devices {
+      active_display("main", true, 0),
+      active_display("ext-vdd", false, 1920),
+      display_device::EnumeratedDevice {.m_device_id = "sec-vdd", .m_display_name = "sec-vdd"},
+    };
+    manager->set_devices(three_devices);
+    manager->set_keep_pending(false);
+    display_device::test_install_settings_manager(std::move(manager), persistence);
+    auto ext_claim = display_device::prepare_stream_display(extend, {.device_id = "ext-vdd", .display_name = "ext-vdd"});
+    ASSERT_TRUE(ext_claim);
+    // Same device_id cannot be simultaneously claimed as extend and secondary.
+    EXPECT_FALSE(display_device::prepare_stream_display(secondary, {.device_id = "ext-vdd", .display_name = "ext-vdd"}));
+    ext_claim.reset();
+    EXPECT_FALSE(display_device::stream_display_claimed());
+  }
+}
+
+TEST(DisplayStreamMode, SecondarySelectionIgnoresCoexistingSiblingVirtualDisplays) {
+  using enum display_device::stream_mode_e;
+
+  const display_device::EnumeratedDeviceList phys_and_two_extend {
+    active_display("phys-1", true, 0),
+    active_display("ext-1", false, 1920),
+    active_display("ext-2", false, 3840),
+    display_device::EnumeratedDevice {.m_device_id = "sec-vdd", .m_friendly_name = "Secondary VDD"},
+  };
+  const display_device::StringSet virtual_targets {"sec-vdd"};
+  const display_device::StringSet sibling_vdds {"ext-1", "ext-2"};
+
+  // Without excluding sibling virtual displays, secondary selection rejects with other_displays_active.
+  EXPECT_EQ(
+    display_device::select_stream_display(secondary, phys_and_two_extend, "", virtual_targets, false).reason,
+    "other_displays_active"
+  );
+
+  // Excluding active sibling virtual displays allows attaching secondary alongside 2+ extend monitors.
+  const auto selected = display_device::select_stream_display(secondary, phys_and_two_extend, "", virtual_targets, false, sibling_vdds);
+  EXPECT_TRUE(selected.reason.empty()) << selected.reason;
+  EXPECT_EQ(selected.device_id, "sec-vdd");
+  EXPECT_TRUE(selected.needs_activation);
+  EXPECT_TRUE(selected.is_mttvdd);
+
+  // A second active physical display must still trigger other_displays_active.
+  display_device::EnumeratedDeviceList two_phys_and_extend = phys_and_two_extend;
+  two_phys_and_extend.push_back(active_display("phys-2", false, 5760));
+  EXPECT_EQ(
+    display_device::select_stream_display(secondary, two_phys_and_extend, "", virtual_targets, false, sibling_vdds).reason,
+    "other_displays_active"
+  );
+}
+
+TEST(DisplayStreamMode, SecondaryTopologyPreservingSiblingsNeverFallsBackToEnsureOnly) {
+  using enum display_device::stream_mode_e;
+  const display_device::StringSet siblings {"ext-1", "ext-2"};
+  int fallback_calls = 0;
+  const auto fallback = [&] {
+    ++fallback_calls;
+    return true;
+  };
+
+  // Null supplied-topology callback refuses to fall back when siblings exist.
+  EXPECT_FALSE(display_device::test_apply_secondary_topology_preserving_siblings("sec-vdd", siblings, nullptr, fallback));
+  EXPECT_EQ(fallback_calls, 0);
+
+  // Failed supplied-topology callback refuses to fall back when siblings exist.
+  int restore_calls = 0;
+  EXPECT_FALSE(display_device::test_apply_secondary_topology_preserving_siblings(
+    "sec-vdd",
+    siblings,
+    [&](const std::vector<std::vector<std::string>> &) {
+      ++restore_calls;
+      return false;
+    },
+    fallback
+  ));
+  EXPECT_EQ(restore_calls, 1);
+  EXPECT_EQ(fallback_calls, 0);
+
+  // Successful supplied-topology callback keeps target and all siblings without calling fallback.
+  std::vector<std::vector<std::string>> captured_topology;
+  EXPECT_TRUE(display_device::test_apply_secondary_topology_preserving_siblings(
+    "sec-vdd",
+    siblings,
+    [&](const std::vector<std::vector<std::string>> &topology) {
+      captured_topology = topology;
+      return true;
+    },
+    fallback
+  ));
+  EXPECT_EQ(fallback_calls, 0);
+  ASSERT_EQ(captured_topology.size(), 3u);
+  EXPECT_EQ(captured_topology[0], (std::vector<std::string> {"sec-vdd"}));
+
+  // Without sibling virtual displays, normal single-display fallback is invoked.
+  EXPECT_TRUE(display_device::test_apply_secondary_topology_preserving_siblings("sec-vdd", {}, nullptr, fallback));
+  EXPECT_EQ(fallback_calls, 1);
+
+  // is_stream_topology_prepared requires every previously active sibling to remain active.
+  const display_device::EnumeratedDeviceList before {
+    active_display("phys-1", true, 0),
+    active_display("ext-1", false, 1920),
+    active_display("ext-2", false, 3840),
+  };
+  const display_device::EnumeratedDeviceList after_ok {
+    active_display("sec-vdd", true, 0),
+    active_display("ext-1", false, 1920),
+    active_display("ext-2", false, 3840),
+  };
+  const display_device::EnumeratedDeviceList after_dropped_sibling {
+    active_display("sec-vdd", true, 0),
+    active_display("ext-1", false, 1920),
+  };
+  EXPECT_TRUE(display_device::test_is_stream_topology_prepared(secondary, before, after_ok, "sec-vdd", siblings));
+  EXPECT_FALSE(display_device::test_is_stream_topology_prepared(secondary, before, after_dropped_sibling, "sec-vdd", siblings));
+}
 
 TEST(VirtualDisplayControl, VirtualDisplayStateNameCoversAllStates) {
   using enum display_device::virtual_display_state_e;
@@ -2614,6 +2846,64 @@ TEST(DisplayStreamMode, ResolutionSyncToggleControlsLaunchAndMidStreamVirtualDis
     ASSERT_TRUE(claim);
     EXPECT_FALSE(display_device::sync_active_virtual_display_mode(2560, 1440, 120));
     EXPECT_TRUE(applied_modes.empty());
+  }
+
+  // Multiple concurrent virtual display claims: targeted sync modifies only the requested display ID.
+  {
+    config::video.virtual_display_sync_resolution.store(true);
+    auto main = active_display("main", true, 0);
+    main.m_info->m_resolution = {1920, 1080};
+    auto virt_a = active_display("virt-a", false, 1920);
+    virt_a.m_info->m_resolution = {1920, 1080};
+    virt_a.m_info->m_refresh_rate = rational_t {60, 1};
+    auto virt_b = active_display("virt-b", false, 3840);
+    virt_b.m_info->m_resolution = {2560, 1440};
+    virt_b.m_info->m_refresh_rate = rational_t {60, 1};
+    const display_device::EnumeratedDeviceList initial {main, virt_a, virt_b};
+    std::vector<std::tuple<std::string, resolution_t, std::optional<unsigned int>>> applied_per_device;
+    const auto persistence = display_device::test_make_watched_persistence();
+    auto manager = std::make_unique<redock_settings_manager_t>(persistence);
+    manager->set_devices(initial);
+    manager->set_keep_pending(false);
+    display_device::test_install_settings_manager(std::move(manager), persistence);
+    display_device::test_set_virtual_display_hooks(
+      [](const std::string &dev_id, std::optional<mode_t> &out_current) -> std::vector<mode_t> {
+        if (dev_id == "virt-a") {
+          out_current = mode_t {1920, 1080, 60};
+        } else if (dev_id == "virt-b") {
+          out_current = mode_t {2560, 1440, 60};
+        }
+        return {{1280, 720, 60}, {1920, 1080, 60}, {2560, 1440, 60}, {2560, 1440, 120}};
+      },
+      [&](const std::string &dev_id, const resolution_t &res, std::optional<unsigned int> fps) {
+        applied_per_device.emplace_back(dev_id, res, fps);
+        return true;
+      }
+    );
+
+    const auto primary_target = display_device::select_stream_display(primary, initial, "", {});
+    const auto target_a = display_device::select_stream_display(extend, initial, "virt-a", {"virt-a"});
+    const auto target_b = display_device::select_stream_display(extend, initial, "virt-b", {"virt-b"});
+    auto claim_primary = display_device::prepare_stream_display(primary, primary_target);
+    auto claim_a = display_device::prepare_stream_display(extend, target_a);
+    auto claim_b = display_device::prepare_stream_display(extend, target_b);
+    ASSERT_TRUE(claim_primary);
+    ASSERT_TRUE(claim_a);
+    ASSERT_TRUE(claim_b);
+    applied_per_device.clear();
+
+    // Ambiguous empty display_id must fail closed when multiple claims are active.
+    EXPECT_FALSE(display_device::sync_active_virtual_display_mode(1280, 720, 60));
+    // Primary claim is not virtual, so targeted sync must return false without touching extend claims.
+    EXPECT_FALSE(display_device::sync_active_virtual_display_mode(1280, 720, 60, primary_target.device_id));
+    EXPECT_TRUE(applied_per_device.empty());
+
+    // Targeted sync for virt-a modifies only virt-a and leaves virt-b untouched.
+    EXPECT_TRUE(display_device::sync_active_virtual_display_mode(1280, 720, 60, "virt-a"));
+    ASSERT_EQ(applied_per_device.size(), 1U);
+    EXPECT_EQ(std::get<0>(applied_per_device.front()), "virt-a");
+    EXPECT_EQ(std::get<1>(applied_per_device.front()), (resolution_t {1280, 720}));
+    EXPECT_EQ(std::get<2>(applied_per_device.front()), (std::optional<unsigned int> {60}));
   }
 }
 

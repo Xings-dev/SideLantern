@@ -29,6 +29,7 @@
 
 // local includes
 #include <src/config.h>
+#include <src/display_device.h>
 #include <src/manual_video_settings.h>
 #include <src/nvhttp.h>
 #include <src/platform/common.h>
@@ -229,8 +230,13 @@ TEST_F(ClientAuthorizationTest, InterleavedHttpsRequestsUseTheirOwnPairedIdentit
     return std::pair {response->status_code, response->content.string()};
   };
   const auto modes = request_mode("/sidelantern/v1/stream-modes").second;
+  const bool multi_vd = display_device::supports_multi_virtual_display();
   EXPECT_NE(modes.find("version=\"1\""), std::string::npos);
   EXPECT_NE(modes.find("join_current=\"0\""), std::string::npos);
+  EXPECT_NE(modes.find(std::string {"multi_virtual_display=\""} + (multi_vd ? "1\"" : "0\"")), std::string::npos) << modes;
+  EXPECT_NE(modes.find("active_sessions=\"0\""), std::string::npos) << modes;
+  EXPECT_NE(modes.find("primary_active=\"0\""), std::string::npos) << modes;
+  EXPECT_NE(modes.find("primary_viewers=\"\""), std::string::npos) << modes;
 #if defined(_WIN32) || defined(__APPLE__)
   EXPECT_NE(modes.find("manual_video_version=\"1\""), std::string::npos);
 #endif
@@ -255,6 +261,11 @@ TEST_F(ClientAuthorizationTest, InterleavedHttpsRequestsUseTheirOwnPairedIdentit
     EXPECT_NE(rejected.find("status_code=\"400\""), std::string::npos);
     EXPECT_NE(rejected.find("unknown_mode"), std::string::npos);
   }
+  for (const auto *path : {"/launch?sidelantern_join_policy=invalid", "/resume?sidelantern_join_policy=invalid"}) {
+    const auto rejected = request_mode(path).second;
+    EXPECT_NE(rejected.find("status_code=\"400\""), std::string::npos);
+    EXPECT_NE(rejected.find("unknown_join_policy"), std::string::npos);
+  }
   {
     auto layout = std::make_shared<platf::deinit_t>();
     const std::weak_ptr<platf::deinit_t> lifetime = layout;
@@ -264,9 +275,19 @@ TEST_F(ClientAuthorizationTest, InterleavedHttpsRequestsUseTheirOwnPairedIdentit
     });
     const auto playing = request_mode("/sidelantern/v1/stream-modes").second;
     EXPECT_NE(playing.find("join_current=\"1\""), std::string::npos);
-    for (const auto *id : {"primary", "secondary", "extend"}) {
-      EXPECT_NE(playing.find(std::string {"id=\""} + id + "\" available=\"1\""), std::string::npos);
+    EXPECT_NE(playing.find("active_sessions=\"1\""), std::string::npos) << playing;
+    EXPECT_NE(playing.find("primary_active=\"1\""), std::string::npos) << playing;
+    EXPECT_NE(playing.find("primary_viewers=\"Virtual display client\""), std::string::npos) << playing;
+    EXPECT_NE(playing.find("id=\"primary\" available=\"1\""), std::string::npos) << playing;
+    EXPECT_NE(playing.find("id=\"extend\" available=\"1\""), std::string::npos) << playing;
+    if (multi_vd) {
+      EXPECT_NE(playing.find("id=\"secondary\" available=\"0\" reason=\"capture_busy\""), std::string::npos) << playing;
+    } else {
+      EXPECT_NE(playing.find("id=\"secondary\" available=\"1\""), std::string::npos) << playing;
     }
+    const auto sec_rejected = request_mode("/launch?sidelantern_mode=secondary&appid=0&localAudioPlayMode=1&rikeyid=1&rikey=46464646464646464646464646464646").second;
+    EXPECT_NE(sec_rejected.find("status_code=\"503\""), std::string::npos) << sec_rejected;
+    EXPECT_NE(sec_rejected.find("capture_busy"), std::string::npos) << sec_rejected;
     const auto incomplete = request_mode("/launch?sidelantern_mode=extend").second;
     EXPECT_NE(incomplete.find("Missing a required launch parameter"), std::string::npos);
     const auto sessions = rtsp_stream::active_sessions();
@@ -362,6 +383,201 @@ TEST_F(ClientAuthorizationTest, InterleavedHttpsRequestsUseTheirOwnPairedIdentit
     EXPECT_NE(by_local.find("127.0.0.1:"), std::string::npos);
     EXPECT_FALSE(local_ticket->via_overlay);
     rtsp_stream::launch_session_clear(local_ticket->id);
+
+    // Takeover terminates only primary tickets/sessions and leaves independent extend sessions intact.
+    clear_ts_session.disable();
+    rtsp_stream::test_support::remove_session(ts_session);
+    auto extend_ticket = std::make_shared<rtsp_stream::launch_session_t>();
+    extend_ticket->id = 9911;
+    extend_ticket->client_uuid = "extend-client-uuid";
+    extend_ticket->client_name = "iPad Pro";
+    extend_ticket->stream_mode = "extend";
+    rtsp_stream::launch_session_raise(extend_ticket);
+    auto primary_ticket = std::make_shared<rtsp_stream::launch_session_t>();
+    primary_ticket->id = 9912;
+    primary_ticket->client_uuid = first_id;
+    primary_ticket->client_name = "MacBook";
+    primary_ticket->stream_mode = "primary";
+    rtsp_stream::launch_session_raise(primary_ticket);
+    auto clear_multi_tickets = util::fail_guard([] {
+      rtsp_stream::launch_session_clear(9911);
+      rtsp_stream::launch_session_clear(9912);
+    });
+
+    const auto takeover_resp = request_mode("/launch?sidelantern_mode=primary&sidelantern_join_policy=takeover&appid=0&localAudioPlayMode=1&rikeyid=1&rikey=46464646464646464646464646464646").second;
+    // Deferred takeover must preserve existing primary ticket 9912 when /launch fails preconditions
+    // (e.g. 503 primary_display_unavailable without a display settings manager), and only terminate
+    // primary tickets when /launch succeeds with 200 — always preserving extend ticket 9911.
+    const bool takeover_succeeded = takeover_resp.find("status_code=\"200\"") != std::string::npos;
+    EXPECT_GE(rtsp_stream::test_support::pending_launch_count(), 2u);
+    bool found_extend = false;
+    bool found_old_primary = false;
+    while (const auto latest = rtsp_stream::test_support::pending_launch()) {
+      if (latest->id == 9911) {
+        found_extend = true;
+      }
+      if (latest->id == 9912) {
+        found_old_primary = true;
+      }
+      rtsp_stream::launch_session_clear(latest->id);
+    }
+    EXPECT_TRUE(found_extend) << takeover_resp;
+    EXPECT_EQ(found_old_primary, !takeover_succeeded) << takeover_resp;
+  }
+  {
+    // While only an extend session is active, multi_vd hosts allow secondary (turning off physical only)
+    // and extend (new independent virtual display), while non-multi_vd hosts reject secondary as capture_busy.
+    auto extend_active = rtsp_stream::test_support::insert_session(
+      first_id,
+      "Extend client",
+      true,
+      {},
+      {"macos-virtual-sidelantern:ext-only", std::make_shared<platf::deinit_t>()},
+      "extend"
+    );
+    auto clear_extend = util::fail_guard([&] {
+      rtsp_stream::test_support::remove_session(extend_active);
+    });
+    const auto modes_with_extend = request_mode("/sidelantern/v1/stream-modes").second;
+    EXPECT_NE(modes_with_extend.find("active_sessions=\"1\""), std::string::npos) << modes_with_extend;
+    EXPECT_NE(modes_with_extend.find("primary_active=\"0\""), std::string::npos) << modes_with_extend;
+    EXPECT_NE(modes_with_extend.find("secondary_active=\"0\""), std::string::npos) << modes_with_extend;
+    EXPECT_NE(modes_with_extend.find("secondary_viewers=\"\""), std::string::npos) << modes_with_extend;
+    if (multi_vd) {
+      EXPECT_NE(modes_with_extend.find("id=\"extend\" available=\"1\""), std::string::npos) << modes_with_extend;
+      EXPECT_EQ(modes_with_extend.find("id=\"secondary\" available=\"0\" reason=\"capture_busy\""), std::string::npos) << modes_with_extend;
+      if (modes_with_extend.find("id=\"primary\" available=\"1\"") != std::string::npos) {
+        EXPECT_NE(modes_with_extend.find("id=\"secondary\" available=\"1\""), std::string::npos) << modes_with_extend;
+      } else {
+        EXPECT_NE(modes_with_extend.find("id=\"secondary\" available=\"0\" reason=\"secondary_display_unavailable\""), std::string::npos) << modes_with_extend;
+      }
+    } else {
+      const auto sec_while_extend = request_mode("/launch?sidelantern_mode=secondary&appid=0&localAudioPlayMode=1&rikeyid=1&rikey=46464646464646464646464646464646").second;
+      EXPECT_NE(sec_while_extend.find("status_code=\"503\""), std::string::npos) << sec_while_extend;
+      EXPECT_NE(sec_while_extend.find("capture_busy"), std::string::npos) << sec_while_extend;
+    }
+
+    // With extend first and then primary active, a second primary viewer must join primary (not extend).
+    auto primary_layout = std::make_shared<platf::deinit_t>();
+    auto primary_active = rtsp_stream::test_support::insert_session(
+      second_id,
+      "Primary client",
+      true,
+      {},
+      {"physical-primary", primary_layout},
+      "primary"
+    );
+    auto clear_primary = util::fail_guard([&] {
+      rtsp_stream::test_support::remove_session(primary_active);
+    });
+    const auto joined_pri = request_mode("/launch?sidelantern_mode=primary&appid=0&localAudioPlayMode=1&rikeyid=1&rikey=46464646464646464646464646464646").second;
+    auto pri_ticket = rtsp_stream::test_support::pending_launch();
+    ASSERT_TRUE(pri_ticket) << joined_pri;
+    const auto pri_ticket_id = pri_ticket->id;
+    auto clear_pri_ticket = util::fail_guard([pri_ticket_id] {
+      rtsp_stream::launch_session_clear(pri_ticket_id);
+    });
+    EXPECT_EQ(pri_ticket->required_display_id, "physical-primary");
+    EXPECT_EQ(pri_ticket->display_claim, primary_layout);
+  }
+  {
+    // While secondary is active, primary is rejected with 503 capture_busy, extend remains available
+    // on multi_vd hosts, and a second secondary viewer shares the existing display and claim.
+    auto sec_claim = std::make_shared<platf::deinit_t>();
+    const std::weak_ptr<platf::deinit_t> sec_claim_weak = sec_claim;
+    auto sec_active = rtsp_stream::test_support::insert_session(
+      first_id,
+      "Secondary host viewer",
+      true,
+      {},
+      {"macos-virtual-sidelantern", sec_claim},
+      "secondary"
+    );
+    auto clear_sec = util::fail_guard([&] {
+      rtsp_stream::test_support::remove_session(sec_active);
+    });
+    const auto modes_with_sec = request_mode("/sidelantern/v1/stream-modes").second;
+    EXPECT_NE(modes_with_sec.find("secondary_active=\"1\""), std::string::npos) << modes_with_sec;
+    EXPECT_NE(modes_with_sec.find("secondary_viewers=\"Secondary host viewer\""), std::string::npos) << modes_with_sec;
+    if (multi_vd) {
+      EXPECT_NE(modes_with_sec.find("id=\"primary\" available=\"0\" reason=\"capture_busy\""), std::string::npos) << modes_with_sec;
+      EXPECT_NE(modes_with_sec.find("id=\"secondary\" available=\"1\" reason=\"\" is_virtual=\"1\""), std::string::npos) << modes_with_sec;
+      EXPECT_NE(modes_with_sec.find("id=\"extend\" available=\"1\" reason=\"\" is_virtual=\"1\""), std::string::npos) << modes_with_sec;
+    }
+    const auto pri_while_sec = request_mode("/launch?sidelantern_mode=primary&appid=0&localAudioPlayMode=1&rikeyid=1&rikey=46464646464646464646464646464646").second;
+    EXPECT_NE(pri_while_sec.find("status_code=\"503\""), std::string::npos) << pri_while_sec;
+    EXPECT_NE(pri_while_sec.find("capture_busy"), std::string::npos) << pri_while_sec;
+
+    const auto sec_join = request_mode("/launch?sidelantern_mode=secondary&appid=0&localAudioPlayMode=1&rikeyid=1&rikey=46464646464646464646464646464646").second;
+    auto sec_ticket = rtsp_stream::test_support::pending_launch();
+    ASSERT_TRUE(sec_ticket) << sec_join;
+    const auto sec_ticket_id = sec_ticket->id;
+    auto clear_sec_ticket = util::fail_guard([sec_ticket_id] {
+      rtsp_stream::launch_session_clear(sec_ticket_id);
+    });
+    EXPECT_NE(sec_join.find("status_code=\"200\""), std::string::npos) << sec_join;
+    EXPECT_EQ(sec_ticket->required_display_id, "macos-virtual-sidelantern");
+    EXPECT_EQ(sec_ticket->display_claim, sec_claim);
+
+    // Releasing the first secondary viewer keeps the shared claim alive until the second leaves.
+    clear_sec.disable();
+    rtsp_stream::test_support::remove_session(sec_active);
+    sec_active.reset();
+    sec_claim.reset();
+    sec_ticket.reset();
+    EXPECT_FALSE(sec_claim_weak.expired());
+    rtsp_stream::launch_session_clear(sec_ticket_id);
+    clear_sec_ticket.disable();
+    EXPECT_TRUE(sec_claim_weak.expired());
+  }
+  {
+    // While secondary is active and no physical primary is present (only the virtual display is active),
+    // /resume?sidelantern_mode=extend on multi_vd hosts synthesizes a keyed virtual display target
+    // instead of failing with 503 secondary_display_unavailable.
+    auto sec_claim = std::make_shared<platf::deinit_t>();
+    auto sec_active = rtsp_stream::test_support::insert_session(
+      first_id,
+      "Secondary host viewer",
+      true,
+      {},
+      {"macos-virtual-sidelantern", sec_claim},
+      "secondary"
+    );
+    auto clear_sec = util::fail_guard([&] {
+      rtsp_stream::test_support::remove_session(sec_active);
+    });
+    if (multi_vd) {
+      boost::property_tree::ptree tree;
+      const auto expected_keyed = display_device::multi_virtual_display_id_for_client("ext-client-key");
+      ASSERT_FALSE(expected_keyed.empty());
+      const auto validated = nvhttp::test_support::validate_stream_request(
+        {{"sidelantern_mode", "extend"}, {"uniqueid", "ext-client-key"}},
+        tree
+      );
+      EXPECT_TRUE(validated.accepted) << tree.get<std::string>("root.sidelantern_reason", "");
+      EXPECT_EQ(validated.device_id, expected_keyed);
+
+      const auto resume_resp = request_mode("/resume?sidelantern_mode=extend&rikeyid=1&rikey=46464646464646464646464646464646").second;
+      EXPECT_EQ(resume_resp.find("secondary_display_unavailable"), std::string::npos) << resume_resp;
+      EXPECT_EQ(resume_resp.find("capture_busy"), std::string::npos) << resume_resp;
+    }
+  }
+  {
+    // Rejected takeover request missing required launch params must not terminate active primary tickets.
+    auto p_ticket = std::make_shared<rtsp_stream::launch_session_t>();
+    p_ticket->id = 9920;
+    p_ticket->client_uuid = first_id;
+    p_ticket->client_name = "Primary Viewer";
+    p_ticket->stream_mode = "primary";
+    rtsp_stream::launch_session_raise(p_ticket);
+    auto clear_p = util::fail_guard([] {
+      rtsp_stream::launch_session_clear(9920);
+    });
+    const auto bad_takeover = request_mode("/launch?sidelantern_mode=primary&sidelantern_join_policy=takeover").second;
+    EXPECT_NE(bad_takeover.find("status_code=\"400\""), std::string::npos) << bad_takeover;
+    EXPECT_EQ(rtsp_stream::test_support::pending_launch_count(), 1u);
+    ASSERT_TRUE(rtsp_stream::test_support::pending_launch());
+    EXPECT_EQ(rtsp_stream::test_support::pending_launch()->id, 9920u);
   }
   EXPECT_EQ(request_mode("/sidelantern/v1/stream-modes", "first").first, "401 Unauthorized");
   const std::string manual_path = "/sidelantern/v1/manual-video";
